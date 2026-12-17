@@ -76,6 +76,16 @@ describe('mapRetellResult — business outcome (conservative)', () => {
     ).toBe(CallOutcome.NOT_REACHED);
   });
 
+  it('maps ivr_reached (call screening) to NOT_REACHED', () => {
+    // An IVR / automated menu was reached and the agent hung up: the human was
+    // never reached, so it is NOT_REACHED, not a completed conversation (UNKNOWN).
+    expect(
+      mapRetellResult(
+        event('call_ended', { call_status: 'ended', disconnection_reason: 'ivr_reached' }),
+      ).outcome,
+    ).toBe(CallOutcome.NOT_REACHED);
+  });
+
   it('maps invalid_destination to WRONG_NUMBER', () => {
     expect(
       mapRetellResult(event('call_ended', { disconnection_reason: 'invalid_destination' })).outcome,

@@ -129,6 +129,11 @@ describe('mapToGuidedBoostStatus — unchanged mapping (Step 6)', () => {
     expect(mapToGuidedBoostStatus({ ...base, callStatus: CallStatus.CANCELED, startedAt: null }).status).toBe('not_attempted');
     expect(mapToGuidedBoostStatus({ ...base, callStatus: CallStatus.CANCELED, startedAt: new Date() }).status).toBe('call_failed');
     expect(mapToGuidedBoostStatus(base).status).toBe('reached_no_booking');
+    // IVR/screening: NOT_REACHED on a telephony-'ended' (COMPLETED) call reports as
+    // no_answer, never reached_no_booking (the human was never reached).
+    expect(
+      mapToGuidedBoostStatus({ ...base, callStatus: CallStatus.COMPLETED, outcome: CallOutcome.NOT_REACHED }),
+    ).toEqual({ status: 'no_answer', reason: 'reached automated screening (IVR)' });
     expect(mapToGuidedBoostStatus({ ...base, callStatus: CallStatus.UNKNOWN })).toEqual({
       status: 'call_failed',
       reason: 'no final result from provider',

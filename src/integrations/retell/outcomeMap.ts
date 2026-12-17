@@ -8,8 +8,8 @@ import type { RetellWebhookEvent } from './webhookSchemas.js';
  * The provider vocabulary is now CONFIRMED from Retell's official docs and SDK
  * types (retell-sdk v6.2.6):
  *   - `call_status`: registered | not_connected | ongoing | ended | error
- *   - `disconnection_reason`: a fixed enum incl. voicemail_reached, dial_busy,
- *     dial_no_answer, invalid_destination, user_requested_dnc,
+ *   - `disconnection_reason`: a fixed enum incl. voicemail_reached, ivr_reached,
+ *     dial_busy, dial_no_answer, invalid_destination, user_requested_dnc,
  *     user_requested_callback, user_hangup, agent_hangup, error_*, ...
  *   - `call_analysis.in_voicemail`: boolean
  *
@@ -76,6 +76,12 @@ function mapOutcome(reason: string | undefined, inVoicemail: boolean): CallOutco
   if (reason === 'voicemail_reached' || inVoicemail) return CallOutcome.VOICEMAIL;
   if (reason === 'dial_no_answer') return CallOutcome.NOT_REACHED;
   if (reason === 'dial_busy') return CallOutcome.NOT_REACHED;
+  // An IVR / automated phone menu (call screening) was reached and the agent hung
+  // up (agent `ivr_option` set to hang up). The human was never reached, so this
+  // is NOT_REACHED — the same business outcome as no-answer/busy — not a completed
+  // conversation. Without this it would fall through to UNKNOWN and be queued for
+  // human review despite being an unambiguous telephony outcome.
+  if (reason === 'ivr_reached') return CallOutcome.NOT_REACHED;
   if (reason === 'invalid_destination') return CallOutcome.WRONG_NUMBER;
   if (reason === 'user_requested_dnc') return CallOutcome.DO_NOT_CONTACT;
   if (reason === 'user_requested_callback') return CallOutcome.CALLBACK_REQUESTED;

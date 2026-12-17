@@ -94,6 +94,14 @@ export function mapToGuidedBoostStatus(input: {
       : { status: 'not_attempted', reason: 'canceled before the call started' };
   }
 
+  // 4a. NOT_REACHED on a telephony-'ended' call means an automated screening/IVR
+  //     answered and the agent hung up (dial no-answer/busy already returned above
+  //     via their NO_ANSWER/BUSY status, so only IVR reaches here). The human was
+  //     never reached, so report it like a no-answer — NOT as a reached conversation.
+  if (outcome === CallOutcome.NOT_REACHED) {
+    return { status: 'no_answer', reason: 'reached automated screening (IVR)' };
+  }
+
   // 4. A completed human call with no other signal.
   if (callStatus === CallStatus.COMPLETED) return { status: 'reached_no_booking' };
 
