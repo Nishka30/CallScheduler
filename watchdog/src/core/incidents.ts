@@ -49,6 +49,17 @@ export class IncidentTracker {
     return [...this.open.values()].map((i) => ({ ...i }));
   }
 
+  /**
+   * Marks a still-open incident's last alert as NOT delivered, so the next `step`
+   * re-sends it. Called when a send failed, so a transient mail outage cannot shelve
+   * a critical alert until the re-alert interval. A no-op if the incident has since
+   * closed (its recovery path already handles that).
+   */
+  markAlertUndelivered(key: string): void {
+    const inc = this.open.get(key);
+    if (inc) inc.lastAlertAt = -1;
+  }
+
   step(checks: CheckOutcome[], now: number): StepResult {
     const debounced = this.debounce(checks);
     const desired = this.correlate(debounced, now);

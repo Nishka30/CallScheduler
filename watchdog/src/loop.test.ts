@@ -144,6 +144,33 @@ describe('Watchdog — integration', () => {
     expect(mailer.sent[1]?.subject).toMatch(/recovered/i);
   });
 
+  it('retries a critical alert whose email send failed (not silently discarded)', async () => {
+    const routes = healthyRoutes();
+    routes.scheduler = { status: 500 };
+    routes.queue = { status: 200, body: stalledQueueBody() };
+
+    let sendCount = 0;
+    const flaky: Mailer = {
+      send: () => {
+        sendCount += 1;
+        return sendCount === 1 ? Promise.reject(new Error('smtp down')) : Promise.resolve();
+      },
+    };
+    // A long re-alert interval would normally suppress any repeat — the retry must come
+    // from the failed-send path, not the reminder cadence.
+    const wd = new Watchdog({
+      env: baseEnv({ RE_ALERT_INTERVAL_MS: '3600000' }),
+      mailer: flaky,
+      fetchImpl: router(routes, calls),
+      clock,
+    });
+
+    await wd.runOnce(); // first send throws
+    await wd.runOnce(); // must retry despite the re-alert interval not elapsing
+
+    expect(sendCount).toBeGreaterThanOrEqual(2);
+  });
+
   it('emits a deep-check digest when enabled', async () => {
     const wd = new Watchdog({
       env: baseEnv({ DEEP_REPORT_EMAIL: 'true', DEEP_CHECK_INTERVAL_MS: '60000' }),

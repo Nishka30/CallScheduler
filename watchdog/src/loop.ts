@@ -137,7 +137,12 @@ export class Watchdog {
     const status = STATUS_FROM_SEVERITY[severity];
     this.lastStatus = status;
 
-    await this.dispatcher.dispatch(actions, now);
+    const failedAlerts = await this.dispatcher.dispatch(actions, now);
+    for (const action of failedAlerts) {
+      // A failed send must not shelve a critical alert: keep the still-open incident
+      // due so the next cycle re-sends it. (Recovery incidents are already closed.)
+      if (action.type !== 'recovery') this.tracker.markAlertUndelivered(action.incident.key);
+    }
 
     if (this.env.DEEP_REPORT_EMAIL && now - this.lastDeepAt >= this.env.DEEP_CHECK_INTERVAL_MS) {
       this.lastDeepAt = now;

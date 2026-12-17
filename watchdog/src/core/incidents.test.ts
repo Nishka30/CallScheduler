@@ -114,4 +114,19 @@ describe('IncidentTracker — lifecycle', () => {
     expect(r.actions).toHaveLength(1);
     expect(r.actions[0]?.incident.severity).toBe('warn');
   });
+
+  it('re-sends an alert marked undelivered, even before the re-alert interval', () => {
+    // A long re-alert interval would normally suppress any repeat for an hour.
+    const t = tracker({ consecutiveFailuresCrit: 1, reAlertIntervalMs: 3_600_000 });
+    const bad = [check('gb_queue', 'critical')];
+    expect(t.step(bad, 0).actions.map((a) => a.type)).toEqual(['open']);
+
+    // Send failed → the loop marks it undelivered.
+    t.markAlertUndelivered('gb_queue');
+
+    // Next cycle re-sends promptly despite the interval not elapsing (no lost alert).
+    const retry = t.step(bad, 100);
+    expect(retry.actions).toHaveLength(1);
+    expect(retry.actions[0]?.incident.key).toBe('gb_queue');
+  });
 });
