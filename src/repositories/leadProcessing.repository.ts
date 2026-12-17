@@ -612,6 +612,47 @@ export async function findByLeadId(leadId: string): Promise<LeadProcessing | nul
   return prisma.leadProcessing.findUnique({ where: { leadId } });
 }
 
+/** A terminal QUEUE pre-dial dead end whose Guided Boost final status was never enqueued. */
+export interface QueueTerminalAwaitingReport {
+  leadId: string;
+  status: typeof ProcessingStatus.SKIPPED | typeof ProcessingStatus.FAILED;
+  decisionReason: string | null;
+  decisionDetail: string | null;
+}
+
+/**
+ * QUEUE pre-dial dead ends whose terminal Guided Boost status was never enqueued:
+ * `source = QUEUE`, `status in (SKIPPED, FAILED)`, `statusReportStatus IS NULL`, and
+ * last touched before `olderThan`. These are rows where the one-shot pre-dial report
+ * write (`markStatusReportPending`) did not land (e.g. a transient DB failure), so
+ * Guided Boost never heard a final status and would otherwise only time the offer out
+ * at its deadline. The `olderThan` guard keeps an in-flight enqueue from being
+ * pre-empted. Read-only; selects only status/decision fields, never the call lifecycle.
+ *
+ * Determinism (why a backfill can map these without re-deriving from a call): a QUEUE
+ * lead reaches SKIPPED only via an invalid/undialable phone at ingest (-> not_attempted),
+ * and FAILED only via a pre-dial provider refusal (-> call_failed). The uncertain path
+ * stays CALLING, and post-dial terminals finalize via the webhook (COMPLETED), so neither
+ * is selected here.
+ */
+export async function findQueueTerminalsAwaitingReport(
+  olderThan: Date,
+  limit: number,
+): Promise<QueueTerminalAwaitingReport[]> {
+  const rows = await prisma.leadProcessing.findMany({
+    where: {
+      source: LeadSource.QUEUE,
+      status: { in: [ProcessingStatus.SKIPPED, ProcessingStatus.FAILED] },
+      statusReportStatus: null,
+      updatedAt: { lte: olderThan },
+    },
+    orderBy: { updatedAt: 'asc' },
+    take: limit,
+    select: { leadId: true, status: true, decisionReason: true, decisionDetail: true },
+  });
+  return rows as QueueTerminalAwaitingReport[];
+}
+
 // ---------------------------------------------------------------------------
 // Guided Boost final-status reporting state (QUEUE leads only).
 // These touch ONLY the statusReport* columns + lastFinalStatus, independent of

@@ -5,6 +5,7 @@ import { runCallerQueuePoll, type CallerQueuePollSummary } from './callerQueue.s
 import { buildStatusReconciliationSweeper } from './statusReconciliation.service.js';
 import { buildDeadlineMonitorSweeper } from './deadlineMonitor.service.js';
 import { buildFinalizationSweeper } from './queueFinalization.service.js';
+import { buildTerminalReportBackfillSweeper } from './terminalReportBackfill.service.js';
 import { buildQueueCallReconciliationSweeper } from './callReconciliation.service.js';
 
 /**
@@ -207,6 +208,16 @@ export function startCallerQueueWorker(config: Env = env): CallerQueueWorker | n
   // is actually sent), so it always runs with the queue worker — not behind a flag.
   const finalizationSweeper = buildFinalizationSweeper(config);
 
+  // Terminal-report backfill (safety net, behind CALLER_STATUS_RECONCILE_ENABLED):
+  // enqueues the deterministic final status for QUEUE pre-dial dead ends whose one-shot
+  // report write never landed, so Guided Boost hears an outcome instead of only timing
+  // the offer out. Runs BEFORE finalization so a backfilled `pending` row is delivered
+  // in the same cycle.
+  const terminalBackfillSweeper = buildTerminalReportBackfillSweeper(config);
+  if (terminalBackfillSweeper) {
+    logger.info('caller queue worker: terminal-report backfill enabled (pre-dial dead-end safety net)');
+  }
+
   // Crash recovery (QUEUE mode, behind LEAD_RECONCILE_ENABLED): recovers leads
   // stranded by a crash/missed webhook. Phase 1 surfaces a stuck CALLING call for
   // review without redialling (uncertain outcome); Phase 2 requeues a stuck
@@ -226,6 +237,10 @@ export function startCallerQueueWorker(config: Env = env): CallerQueueWorker | n
   const sweeps: Array<{ label: string; run: () => Promise<unknown> }> = [];
   if (deadlineMonitor)
     sweeps.push({ label: 'deadline monitor', run: () => deadlineMonitor.runSweep() });
+  // Backfill a missing terminal report BEFORE finalization so the row it arms as
+  // `pending` (due immediately) is delivered in the same cycle.
+  if (terminalBackfillSweeper)
+    sweeps.push({ label: 'terminal-report backfill', run: () => terminalBackfillSweeper.runSweep() });
   sweeps.push({ label: 'finalization', run: () => finalizationSweeper.runSweep() });
   if (statusSweeper)
     sweeps.push({ label: 'status reconciliation', run: () => statusSweeper.runSweep() });

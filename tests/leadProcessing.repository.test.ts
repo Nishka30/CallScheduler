@@ -711,6 +711,29 @@ describe('QUEUE finalization (pending → send) queries', () => {
     ]);
   });
 
+  it('findQueueTerminalsAwaitingReport selects stale QUEUE SKIPPED/FAILED rows with no report yet', async () => {
+    const { findQueueTerminalsAwaitingReport } = await import(
+      '../src/repositories/leadProcessing.repository.js'
+    );
+    leadProcessing.findMany.mockResolvedValue([
+      { leadId: 'lead-1', status: ProcessingStatus.SKIPPED, decisionReason: 'phone_not_validated', decisionDetail: 'bad' },
+    ]);
+    const olderThan = new Date('2026-11-15T09:00:00.000Z');
+
+    const result = await findQueueTerminalsAwaitingReport(olderThan, 100);
+
+    const call = leadProcessing.findMany.mock.calls[0]![0] as { where: Record<string, unknown> };
+    expect(call.where).toMatchObject({
+      source: 'QUEUE',
+      status: { in: [ProcessingStatus.SKIPPED, ProcessingStatus.FAILED] },
+      statusReportStatus: null,
+      updatedAt: { lte: olderThan },
+    });
+    expect(result).toEqual([
+      { leadId: 'lead-1', status: ProcessingStatus.SKIPPED, decisionReason: 'phone_not_validated', decisionDetail: 'bad' },
+    ]);
+  });
+
   it('claimPendingFinalization CAS leases a due pending report (one winner)', async () => {
     const { claimPendingFinalization } = await import(
       '../src/repositories/leadProcessing.repository.js'
