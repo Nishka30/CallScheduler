@@ -56,6 +56,15 @@ const envSchema = z.object({
   CALL_READ_API_KEY: optionalString(),
 
   /**
+   * Shared secret for the read-only operational metrics endpoint
+   * (`GET /ops/queue-metrics`), consumed server-side by the external Watchdog.
+   * Presented in the `X-Ops-Metrics-Key` header and compared in constant time.
+   * Optional: when unset the endpoint FAILS CLOSED and returns 404 (it does not
+   * advertise itself). The endpoint exposes COUNTS ONLY — never any lead data.
+   */
+  OPS_METRICS_KEY: optionalString(),
+
+  /**
    * The only supported way to configure the database. Must be a postgres URL;
    * the value itself is never logged.
    */

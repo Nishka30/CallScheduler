@@ -3,10 +3,15 @@ import { healthRouter } from './health.routes.js';
 import { callsRouter } from './calls.routes.js';
 import { leadLifecycleRouter } from './leadLifecycle.routes.js';
 import { leadTraceRouter } from './leadTrace.routes.js';
+import { opsRouter } from './ops.routes.js';
 
 export const router: Router = Router();
 
 router.use('/health', healthRouter);
+
+// Read-only operational metrics (counts only) for the external Watchdog.
+// Secret-gated (OPS_METRICS_KEY); returns 404 when the secret is unset.
+router.use('/ops', opsRouter);
 
 // Authenticated call-history read API (source of truth for call detail/QC).
 router.use('/api/calls', callsRouter);
