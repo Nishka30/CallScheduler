@@ -401,6 +401,7 @@ export async function initiateCallForLead(
     processingId: calling.id,
     processingVersion: calling.version,
     retellClient,
+    config,
     now,
   });
 }
@@ -419,6 +420,8 @@ export interface PlaceCallParams {
   processingVersion: number;
   /** Retell client to dial with (already constructed with the right config). */
   retellClient: RetellClient;
+  /** App config (for rate-limit backoff knobs on a 429 requeue). Defaults to env. */
+  config?: Env;
   /** Clock, injected for tests. */
   now: () => Date;
 }
@@ -444,6 +447,7 @@ export interface PlaceCallParams {
 export async function placeCall(params: PlaceCallParams): Promise<OrchestratorResult> {
   const { leadId, toNumber, context, callRecordId, processingId, processingVersion, retellClient, now } =
     params;
+  const config = params.config ?? env;
 
   const dynamicVariables = buildAgentDynamicVariables(context);
   try {
@@ -475,7 +479,7 @@ export async function placeCall(params: PlaceCallParams): Promise<OrchestratorRe
       retellCallId: call.callId,
     };
   } catch (error) {
-    return handleDialFailure(leadId, callRecordId, processingId, processingVersion, error);
+    return handleDialFailure(leadId, callRecordId, processingId, processingVersion, error, config, now);
   }
 }
 
@@ -609,6 +613,8 @@ async function handleDialFailure(
   processingId: string,
   processingVersion: number,
   error: unknown,
+  config: Env,
+  now: () => Date,
 ): Promise<OrchestratorResult> {
   const safe = error instanceof RetellApiError ? describeRetellError(error) : { kind: 'unknown' };
 
@@ -637,7 +643,15 @@ async function handleDialFailure(
   // re-dials, bounded by the offer deadline. The requeue is a version+status CAS, so
   // if the lead already moved on we fall through to the permanent path (a safe no-op).
   if (error instanceof RetellApiError && error.kind === 'rate_limited') {
-    const requeued = await requeueRateLimitedCall(processingId, processingVersion);
+    // Honour the provider's Retry-After (clamped), or a fallback backoff, as a cooldown
+    // on the requeued ELIGIBLE row so the next poll does not immediately re-dial into the
+    // same rate-limit. The QUEUE recovery path reads this before re-dispatching.
+    const backoffMs = Math.min(
+      error.retryAfterMs ?? config.CALLER_RATE_LIMIT_BACKOFF_MS,
+      config.CALLER_RATE_LIMIT_MAX_BACKOFF_MS,
+    );
+    const nextRetryAt = new Date(now().getTime() + backoffMs);
+    const requeued = await requeueRateLimitedCall(processingId, processingVersion, nextRetryAt);
     if (requeued) {
       // Resolve the attempt so a later retry can open a fresh CallRecord. No CRM
       // note: a transient retry is not a terminal business result (unlike the

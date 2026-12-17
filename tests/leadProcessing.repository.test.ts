@@ -53,6 +53,7 @@ const {
   markCalling,
   requeueForRetry,
   requeueRateLimitedCall,
+  failRateLimitExhausted,
   sanitizeErrorMessage,
 } = await import('../src/repositories/leadProcessing.repository.js');
 
@@ -411,6 +412,46 @@ describe('requeueRateLimitedCall', () => {
     leadProcessing.updateMany.mockResolvedValue({ count: 0 });
 
     expect(await requeueRateLimitedCall('id-1', 7)).toBe(false);
+  });
+
+  it('persists the cooldown (nextRetryAt) when one is supplied, and omits it otherwise', async () => {
+    leadProcessing.updateMany.mockResolvedValue({ count: 1 });
+    const cooldown = new Date('2026-11-15T09:05:00.000Z');
+
+    await requeueRateLimitedCall('id-1', 7, cooldown);
+    const withCooldown = leadProcessing.updateMany.mock.calls[0]![0] as { data: Record<string, unknown> };
+    expect(withCooldown.data.nextRetryAt).toEqual(cooldown);
+
+    leadProcessing.updateMany.mockClear();
+    await requeueRateLimitedCall('id-1', 7);
+    const without = leadProcessing.updateMany.mock.calls[0]![0] as { data: Record<string, unknown> };
+    expect(without.data).not.toHaveProperty('nextRetryAt');
+  });
+});
+
+describe('failRateLimitExhausted', () => {
+  it('finalises ONLY an ELIGIBLE QUEUE lead to FAILED, clearing the cooldown', async () => {
+    leadProcessing.updateMany.mockResolvedValue({ count: 1 });
+    const now = new Date('2026-11-15T09:06:00.000Z');
+
+    const ok = await failRateLimitExhausted('lead-1', now);
+
+    expect(ok).toBe(true);
+    const call = leadProcessing.updateMany.mock.calls[0]![0] as {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    };
+    expect(call.where).toEqual({ leadId: 'lead-1', source: 'QUEUE', status: ProcessingStatus.ELIGIBLE });
+    expect(call.data).toMatchObject({
+      status: ProcessingStatus.FAILED,
+      nextRetryAt: null,
+      decisionReason: 'rate_limit_exhausted',
+    });
+  });
+
+  it('returns false when the lead is not an ELIGIBLE QUEUE row (CAS lost)', async () => {
+    leadProcessing.updateMany.mockResolvedValue({ count: 0 });
+    expect(await failRateLimitExhausted('lead-1')).toBe(false);
   });
 });
 

@@ -21,6 +21,7 @@ vi.mock('../src/repositories/leadProcessing.repository.js', () => ({
   ingestQueueLeadProcessing: vi.fn(),
   claimEligibleLead: vi.fn(),
   markCalling: vi.fn(),
+  failRateLimitExhausted: vi.fn(),
   sanitizeErrorMessage: (e: unknown) => String(e),
 }));
 
@@ -45,9 +46,8 @@ vi.mock('../src/services/guidedBoostStatus.service.js', () => ({
 }));
 
 const { runCallerQueuePoll } = await import('../src/services/callerQueue.service.js');
-const { findByLeadId, ingestQueueLeadProcessing, claimEligibleLead, markCalling } = await import(
-  '../src/repositories/leadProcessing.repository.js'
-);
+const { findByLeadId, ingestQueueLeadProcessing, claimEligibleLead, markCalling, failRateLimitExhausted } =
+  await import('../src/repositories/leadProcessing.repository.js');
 const { recordCallAttempt } = await import('../src/repositories/callRecord.repository.js');
 const { placeCall } = await import('../src/services/callOrchestrator.service.js');
 const { enqueuePreDialFinalStatus } = await import('../src/services/guidedBoostStatus.service.js');
@@ -294,6 +294,93 @@ describe('runCallerQueuePoll — batch ingestion', () => {
     });
 
     expect(placeCall).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ received: 1, duplicates: 1, dialed: 0 });
+  });
+
+  it('does NOT re-dial a rate-limited ELIGIBLE offer still within its cooldown (honours Retry-After)', async () => {
+    // now = 09:00:30; cooldown ends 09:01:00 (future) -> must not re-dial this cycle.
+    vi.mocked(findByLeadId).mockResolvedValue({
+      id: 'p',
+      leadId: 'lead-1',
+      status: ProcessingStatus.ELIGIBLE,
+      source: 'QUEUE',
+      attemptCount: 1,
+      nextRetryAt: new Date('2026-11-15T09:01:00.000Z'),
+    } as never);
+
+    const summary = await runCallerQueuePoll({
+      ...deps(),
+      queueClient: batchClient([queueLead({ leadId: 'lead-1' })]),
+    });
+
+    expect(placeCall).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ received: 1, dialed: 0, cooledDown: 1 });
+  });
+
+  it('re-dials a rate-limited ELIGIBLE offer once its cooldown has elapsed', async () => {
+    // cooldown ended 09:00:00 (past) -> due again.
+    vi.mocked(findByLeadId).mockResolvedValue({
+      id: 'p',
+      leadId: 'lead-1',
+      status: ProcessingStatus.ELIGIBLE,
+      source: 'QUEUE',
+      attemptCount: 1,
+      nextRetryAt: new Date('2026-11-15T09:00:00.000Z'),
+    } as never);
+
+    const summary = await runCallerQueuePoll({
+      ...deps(),
+      queueClient: batchClient([queueLead({ leadId: 'lead-1' })]),
+    });
+
+    expect(placeCall).toHaveBeenCalledTimes(1);
+    expect(summary).toMatchObject({ received: 1, dialed: 1 });
+  });
+
+  it('finalises FAILED and reports call_failed when the rate-limit retry cap is reached', async () => {
+    vi.mocked(failRateLimitExhausted).mockResolvedValue(true);
+    vi.mocked(findByLeadId).mockResolvedValue({
+      id: 'p',
+      leadId: 'lead-1',
+      status: ProcessingStatus.ELIGIBLE,
+      source: 'QUEUE',
+      attemptCount: 5, // == default CALLER_RATE_LIMIT_MAX_ATTEMPTS
+      nextRetryAt: null,
+    } as never);
+
+    const summary = await runCallerQueuePoll({
+      ...deps(),
+      queueClient: batchClient([queueLead({ leadId: 'lead-1' })]),
+    });
+
+    expect(failRateLimitExhausted).toHaveBeenCalledWith('lead-1', expect.any(Date));
+    expect(placeCall).not.toHaveBeenCalled();
+    expect(enqueuePreDialFinalStatus).toHaveBeenCalledWith(
+      'lead-1',
+      'call_failed',
+      expect.any(String),
+      expect.anything(),
+    );
+    expect(summary).toMatchObject({ received: 1, dialed: 0, rateLimitExhausted: 1 });
+  });
+
+  it('treats an exhausted offer whose finalise CAS lost as a duplicate (never a false report)', async () => {
+    vi.mocked(failRateLimitExhausted).mockResolvedValue(false);
+    vi.mocked(findByLeadId).mockResolvedValue({
+      id: 'p',
+      leadId: 'lead-1',
+      status: ProcessingStatus.ELIGIBLE,
+      source: 'QUEUE',
+      attemptCount: 5,
+      nextRetryAt: null,
+    } as never);
+
+    const summary = await runCallerQueuePoll({
+      ...deps(),
+      queueClient: batchClient([queueLead({ leadId: 'lead-1' })]),
+    });
+
+    expect(enqueuePreDialFinalStatus).not.toHaveBeenCalled();
     expect(summary).toMatchObject({ received: 1, duplicates: 1, dialed: 0 });
   });
 

@@ -184,12 +184,40 @@ describe('placeCall — reusable call-placement primitive', () => {
     const result = await placeCall(p);
 
     expect(result).toMatchObject({ outcome: 'provider_rate_limited', reason: 'rate_limited' });
-    expect(requeueRateLimitedCall).toHaveBeenCalledWith('proc-1', 2);
+    // Now also passes a cooldown (nextRetryAt) as the 3rd argument.
+    expect(requeueRateLimitedCall).toHaveBeenCalledWith('proc-1', 2, expect.any(Date));
     expect(completeProcessing).not.toHaveBeenCalled();
     // The attempt is resolved so a retry can open a fresh CallRecord, but no CRM
     // failure note is delivered (a transient retry is not a terminal business result).
     expect(markCallAttemptFailed).toHaveBeenCalledWith('call-1', 'rate_limited');
     expect(deliverCallNote).not.toHaveBeenCalled();
+  });
+
+  it('honours the provider Retry-After as the requeue cooldown (clamped)', async () => {
+    const { parseEnv } = await import('../src/config/env.js');
+    const cfg = parseEnv({
+      DATABASE_URL: 'postgresql://u:p@localhost:5432/db',
+      CALLER_RATE_LIMIT_MAX_BACKOFF_MS: '300000',
+    });
+    const p = {
+      ...params({
+        retellResult: new RetellApiError('rate_limited', 'slow down', {
+          path: '/x',
+          status: 429,
+          retryAfterMs: 45_000,
+        }),
+      }),
+      config: cfg,
+    };
+
+    await placeCall(p);
+
+    // nextRetryAt = now + min(retryAfterMs, maxBackoff) = NOW + 45s.
+    expect(requeueRateLimitedCall).toHaveBeenCalledWith(
+      'proc-1',
+      2,
+      new Date(NOW.getTime() + 45_000),
+    );
   });
 
   it('surfaces the provider Retry-After hint in the rate-limit lifecycle metadata', async () => {

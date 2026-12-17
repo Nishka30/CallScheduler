@@ -492,6 +492,34 @@ const envSchema = z.object({
    * limits). Default 5.
    */
   CALLER_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(5),
+
+  /**
+   * Fallback cooldown applied after a provider rate-limit (429) requeues a QUEUE
+   * offer to ELIGIBLE, used when the provider gave no `Retry-After` hint. The next
+   * poll will not re-dial the offer until this cooldown elapses (honoured at
+   * dispatch/recovery, never an in-request sleep). A provider-supplied Retry-After
+   * takes precedence, clamped to CALLER_RATE_LIMIT_MAX_BACKOFF_MS. Default 30s.
+   */
+  CALLER_RATE_LIMIT_BACKOFF_MS: z.coerce.number().int().min(1_000).max(600_000).default(30_000),
+
+  /** Upper bound on a honoured Retry-After cooldown, so a huge hint cannot park an
+   * offer past all sensible retries. Default 5 min. */
+  CALLER_RATE_LIMIT_MAX_BACKOFF_MS: z.coerce
+    .number()
+    .int()
+    .min(1_000)
+    .max(1_800_000)
+    .default(300_000),
+
+  /**
+   * Max dial attempts for a single QUEUE offer that keeps getting rate-limited
+   * (429). `attemptCount` counts dial-claims, which for a QUEUE lead only grows via
+   * rate-limit requeues; once it reaches this cap the offer is finalised FAILED and
+   * reported `call_failed` to Guided Boost instead of being re-dispatched forever
+   * (the offer deadline also bounds it, but this gives a clean, reported end).
+   * Default 5.
+   */
+  CALLER_RATE_LIMIT_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
 });
 
 export type Env = z.infer<typeof envSchema>;

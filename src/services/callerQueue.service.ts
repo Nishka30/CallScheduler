@@ -15,6 +15,7 @@ import {
 import { placeCall, type OrchestratorResult } from './callOrchestrator.service.js';
 import {
   claimEligibleLead,
+  failRateLimitExhausted,
   findByLeadId,
   ingestQueueLeadProcessing,
   markCalling,
@@ -46,6 +47,10 @@ export type QueueIngestOutcome =
   | 'duplicate'
   /** Phone failed the existing E.164 verdict — recorded SKIPPED, never dialled. */
   | 'rejected_phone'
+  /** A rate-limited offer still within its Retry-After cooldown — not re-dialled yet. */
+  | 'cooling_down'
+  /** A rate-limited offer that exhausted its retry cap — finalised FAILED, report call_failed. */
+  | 'rate_limit_exhausted'
   /** Passed technical safety; ingested ELIGIBLE and ready for the call path. */
   | 'prepared';
 
@@ -185,6 +190,34 @@ export async function ingestQueueLead(
     // Every other existing state (CALLING/PROCESSING in flight, terminal, POLL,
     // NEEDS_REVIEW) keeps the one-call guarantee and is skipped as a duplicate.
     if (existing.status === ProcessingStatus.ELIGIBLE && isQueueSource(existing.source)) {
+      // Rate-limit retry CAP: a QUEUE offer that the provider rate-limited on every
+      // attempt up to the cap is finalised FAILED (reported call_failed by the caller)
+      // rather than re-dispatched until the deadline. attemptCount grows only via the
+      // 429 requeue for a QUEUE lead, so it is the rate-limit retry counter here.
+      if (existing.attemptCount >= config.CALLER_RATE_LIMIT_MAX_ATTEMPTS) {
+        const failed = await failRateLimitExhausted(leadId, now());
+        if (failed) {
+          logger.warn(
+            { leadId, attemptCount: existing.attemptCount },
+            'caller queue: rate-limit retries exhausted; finalised FAILED (will report call_failed)',
+          );
+          return { outcome: 'rate_limit_exhausted', leadId, reason: 'rate_limit_exhausted' };
+        }
+        // CAS lost (the row was claimed/finalised elsewhere): do not report; treat as a
+        // duplicate no-op so we never mis-report over a real outcome.
+        return { outcome: 'duplicate', leadId, reason: 'already_in_workflow' };
+      }
+
+      // Rate-limit COOLDOWN: honour the provider's Retry-After — do not re-dial until the
+      // persisted cooldown elapses. GB keeps re-offering, so a later poll re-dials once due.
+      if (existing.nextRetryAt && existing.nextRetryAt.getTime() > now().getTime()) {
+        logger.info(
+          { leadId, nextRetryAt: existing.nextRetryAt.toISOString() },
+          'caller queue: offer cooling down after a rate-limit; not re-dialling yet',
+        );
+        return { outcome: 'cooling_down', leadId, reason: 'rate_limit_cooldown' };
+      }
+
       const verdict = readPhoneVerdict({ phone_e164: queueLead.phone, valid: true });
       if (verdict.status === 'valid') {
         logger.info(
@@ -382,6 +415,7 @@ export async function dialPreparedQueueLead(
     processingId: calling.id,
     processingVersion: calling.version,
     retellClient,
+    config,
     now,
   });
 }
@@ -403,6 +437,10 @@ export interface CallerQueuePollSummary {
   rejectedPhone: number;
   /** Dials the provider rate-limited (429) — requeued ELIGIBLE for retry, NOT reported terminal. */
   rateLimited: number;
+  /** Re-offered rate-limited offers still within their Retry-After cooldown — not re-dialled. */
+  cooledDown: number;
+  /** Rate-limited offers that exhausted the retry cap — finalised FAILED + reported call_failed. */
+  rateLimitExhausted: number;
   /** Offers skipped because the master switch flipped mid-cycle. */
   callingDisabled: number;
   /** Terminal pre-dial statuses successfully enqueued to Guided Boost this cycle. */
@@ -427,6 +465,8 @@ function emptySummary(enabled: boolean, fetched: boolean): CallerQueuePollSummar
     duplicates: 0,
     rejectedPhone: 0,
     rateLimited: 0,
+    cooledDown: 0,
+    rateLimitExhausted: 0,
     callingDisabled: 0,
     terminalReported: 0,
     expired: 0,
@@ -543,6 +583,23 @@ async function ingestOffer(
       return null;
     case 'calling_disabled':
       summary.callingDisabled += 1;
+      return null;
+    case 'cooling_down':
+      // Honouring Retry-After: the re-offered lead is still cooling down. Not a dial,
+      // not a failure — GB keeps the offer open and a later poll re-dials when due.
+      summary.cooledDown += 1;
+      return null;
+    case 'rate_limit_exhausted':
+      // Retries exhausted: the row is now FAILED. Report call_failed so GB stops
+      // re-offering it (same durable, idempotent reporting as any pre-dial dead end).
+      summary.rateLimitExhausted += 1;
+      await reportPreDialTerminal(
+        result.leadId,
+        'call_failed',
+        'provider rate-limited every dial attempt up to the retry cap',
+        deps,
+        summary,
+      );
       return null;
     case 'rejected_phone':
       summary.rejectedPhone += 1;

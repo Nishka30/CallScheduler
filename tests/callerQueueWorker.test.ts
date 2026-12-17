@@ -18,6 +18,8 @@ function summary(over: Partial<CallerQueuePollSummary> = {}): CallerQueuePollSum
     duplicates: 0,
     rejectedPhone: 0,
     rateLimited: 0,
+    cooledDown: 0,
+    rateLimitExhausted: 0,
     callingDisabled: 0,
     terminalReported: 0,
     expired: 0,

@@ -592,6 +592,7 @@ export async function requeueForRetry(
 export async function requeueRateLimitedCall(
   id: string,
   expectedVersion: number,
+  nextRetryAt?: Date,
 ): Promise<boolean> {
   const { count } = await prisma.leadProcessing.updateMany({
     where: { id, version: expectedVersion, status: ProcessingStatus.CALLING },
@@ -600,7 +601,36 @@ export async function requeueRateLimitedCall(
       version: { increment: 1 },
       claimedAt: null,
       claimedBy: null,
+      // Cooldown honouring the provider's Retry-After (or a fallback backoff). Only
+      // the QUEUE recovery/dispatch path reads this on an ELIGIBLE row; no poll sweep
+      // consumes nextRetryAt for an ELIGIBLE row, so this stays inert elsewhere.
+      ...(nextRetryAt === undefined ? {} : { nextRetryAt }),
       lastError: 'rate_limited: provider refused the dial (429); requeued for retry',
+    },
+  });
+
+  return count === 1;
+}
+
+/**
+ * Finalises a QUEUE offer whose rate-limit retries are exhausted: ELIGIBLE -> FAILED.
+ * Status+source-guarded CAS (only an ELIGIBLE QUEUE row), so a lead that a worker
+ * claimed or that moved on is a safe no-op. Clears the cooldown. The caller reports
+ * `call_failed` to Guided Boost so the offer stops being re-offered.
+ */
+export async function failRateLimitExhausted(
+  leadId: string,
+  now: Date = new Date(),
+): Promise<boolean> {
+  const { count } = await prisma.leadProcessing.updateMany({
+    where: { leadId, source: LeadSource.QUEUE, status: ProcessingStatus.ELIGIBLE },
+    data: {
+      status: ProcessingStatus.FAILED,
+      version: { increment: 1 },
+      nextRetryAt: null,
+      decisionReason: 'rate_limit_exhausted',
+      decisionDetail: 'provider rate-limited every dial attempt up to the cap',
+      decidedAt: now,
     },
   });
 
