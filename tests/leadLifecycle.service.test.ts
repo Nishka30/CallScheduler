@@ -1,3 +1,4 @@
+import type { AppointmentRecord } from '@prisma/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/lib/prisma.js', () => ({
@@ -24,7 +25,11 @@ vi.mock('../src/repositories/callRecord.repository.js', () => ({
 }));
 
 // Default: no appointment (not booked). Individual tests can override.
-const findLatestAppointmentForLead = vi.fn(() => Promise.resolve(null));
+// Typed with a rest-parameter call signature matching the repository contract
+// so the `findLatestAppointmentForLead(...a)` forwarding spread type-checks.
+const findLatestAppointmentForLead = vi.fn<(...args: unknown[]) => Promise<AppointmentRecord | null>>(
+  () => Promise.resolve(null),
+);
 vi.mock('../src/repositories/appointmentRecord.repository.js', () => ({
   findLatestAppointmentForLead: (...a: unknown[]) => findLatestAppointmentForLead(...a),
   listBookedLeadIds: vi.fn(() => Promise.resolve(new Set())),
