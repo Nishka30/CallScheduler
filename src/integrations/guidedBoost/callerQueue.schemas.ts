@@ -15,17 +15,23 @@ import type { FormAnswer } from '../../services/leadContext.service.js';
  *   - It is then converted to the internal `QueueLead` representation (camelCase,
  *     parsed types). Downstream code only ever sees `QueueLead`.
  *
- * CONFIRMED response shape (David, observed in production):
- *   { "now": "<iso>", "leads": [ { "id": "<lead id>", ... } ] }
- * `leads` is an ARRAY, and the lead item's identifier is `id` (NOT `lead_id`).
- * The remaining item fields (phone, name, email, brand, page_slug, answers,
- * summary, time_zone, offered_at, call_before, is_test) are OPTIONAL: a given
- * offer may carry only a subset, so a missing one must never reject the whole
- * response (that previously threw and stalled the poller). `lead_id` is still
- * accepted as a fallback for the earlier written contract.
+ * CONFIRMED response shape, VERIFIED against the Guided Boost source
+ * (`src/lib/caller-offers.server.ts` `callerQueue()` / `QueueItem`, snapshot
+ * 2026-12-01):
+ *   { "now": "<iso>", "leads": [ { "lead_id": "<lead id>", ... } ] }
+ * `leads` is an ARRAY (up to 20, oldest `offered_at` first). The GB source emits the
+ * identifier as `lead_id`; an earlier production observation reported `id`, so we
+ * accept EITHER (`id` preferred, `lead_id` fallback) and never depend on which is
+ * live. The remaining item fields (phone, name, email, brand, page_slug, answers,
+ * summary, time_zone, offered_at, call_before, is_test) match GB's `QueueItem`
+ * one-for-one and are treated as OPTIONAL here: GB currently always sends phone
+ * (it skips an offer without one) and most fields, but tolerating a missing one
+ * means a partial offer can never reject the whole response (that previously threw
+ * and stalled the poller).
  *
- * The queue returns zero or one lead; `parseQueueResponse` extracts the item from
- * the `leads` array (or a bare array / `{lead}` wrapper) without inventing fields.
+ * `parseQueueBatch` returns every valid offer; `parseQueueResponse` (legacy) returns
+ * only the first. Both extract from the `leads` array (or a bare array / `{lead}`
+ * wrapper) without inventing fields.
  */
 
 const PATH = '/api/caller/queue';
@@ -185,4 +191,37 @@ export function parseQueueResponse(payload: unknown): QueueLead | null {
   }
 
   return toQueueLead(parsed.data);
+}
+
+/**
+ * Validates a queue response and returns EVERY valid offer, oldest first, as
+ * Guided Boost sends them (`GET /api/caller/queue` returns up to 20 open offers).
+ *
+ * Unlike `parseQueueResponse` (which keeps only the first), this retains the whole
+ * batch so the ingestion worker can process all offers in one cycle instead of
+ * head-of-line blocking on the oldest. Each item is validated INDEPENDENTLY: a
+ * single malformed offer is logged (with its Zod issue locations) and skipped, and
+ * never voids the valid offers around it. An empty or unrecognised payload yields
+ * an empty array — it never throws, so a shape surprise can only ever withhold
+ * offers, never stall the poller.
+ */
+export function parseQueueBatch(payload: unknown): QueueLead[] {
+  const items = extractItems(payload);
+  const leads: QueueLead[] = [];
+  for (const [index, raw] of items.entries()) {
+    const parsed = queueItemSchema.safeParse(raw);
+    if (!parsed.success) {
+      logger.error(
+        {
+          path: PATH,
+          index,
+          issues: parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.code}`),
+        },
+        'caller queue: an offered item did not match the expected shape; skipping that offer',
+      );
+      continue;
+    }
+    leads.push(toQueueLead(parsed.data));
+  }
+  return leads;
 }

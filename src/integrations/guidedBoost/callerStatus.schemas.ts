@@ -4,15 +4,16 @@ import { z } from 'zod';
  * Typed contract for the Guided Boost caller FINAL-STATUS report
  * (`POST /api/caller/leads/<lead_id>/status`).
  *
- * SOURCE OF TRUTH: David's confirmed written contract (handoff + confirmed
- * answers), chosen deliberately because the `/api/caller/*` routes are not present
- * in the Guided Boost source clone available here. Nothing below is invented
- * beyond that written contract; fields not confirmed there are not sent.
+ * SOURCE OF TRUTH: David's confirmed written contract, now VERIFIED field-for-field
+ * against the Guided Boost source (`src/routes/api/caller/leads.$id.status.ts` and
+ * `src/lib/caller-offers.server.ts`, snapshot 2026-12-01). GB's `reportStatus` reads
+ * exactly `status`, `reason`, `summary`, `transcript`, `recording_url`, `call_id`,
+ * `started_at`, `ended_at` — the names below — and maps `started_at`/`ended_at` to
+ * its own `call_started_at`/`call_ended_at` columns. Nothing here is invented.
  *
- * Scope note (Step 6): `call_in_progress` is NOT included here. It is a near-
- * deadline extension signal that belongs to a later step, and — per the step's
- * rule — it is not added from the handoff alone while the Guided Boost source
- * does not confirm it as an accepted status.
+ * `call_in_progress` (the one-time near-deadline extension signal) is defined lower
+ * in this file but kept OUT of the FINAL status enum, so a final result can never be
+ * set to it. GB confirms it as an accepted interim status (`INTERIM_STATUS`).
  */
 
 /** The nine confirmed FINAL statuses (terminal results of one call attempt). */
@@ -50,12 +51,10 @@ export function isGuidedBoostFinalStatus(value: unknown): value is GuidedBoostFi
  * The request body for a final-status report.
  *
  * `status` + optional `reason` are always present. The artifact fields are
- * included ONLY when actually available (never fabricated) and use the snake_case
- * names consistent with the rest of David's contract (`lead_id`, `call_before`,
- * `offered_at`, …). David's written contract allows summary, transcript, recording
- * URL, call id and started/ended times on a final status; the EXACT JSON field
- * names are inferred from that snake_case convention (flagged as a contract
- * ambiguity to confirm — see the Step 9 report).
+ * included ONLY when actually available (never fabricated). Their exact JSON names
+ * are CONFIRMED against GB's `reportStatus`/`details()` (snapshot 2026-12-01): GB
+ * truncates `reason` to 500 chars (we cap at 200), `summary` to 4000, `transcript`
+ * to 60000, `recording_url` to 1000, `call_id` to 200 — all within our bounds.
  */
 export const finalStatusRequestSchema = z.object({
   status: guidedBoostFinalStatusSchema,

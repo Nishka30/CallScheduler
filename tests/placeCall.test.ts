@@ -29,6 +29,7 @@ vi.mock('../src/repositories/leadProcessing.repository.js', () => ({
   claimEligibleLead: vi.fn(),
   markCalling: vi.fn(),
   completeProcessing: vi.fn(),
+  requeueRateLimitedCall: vi.fn(),
   finalizeRejectedEligibleLead: vi.fn(),
   finalizeHoldExpired: vi.fn(),
 }));
@@ -49,7 +50,7 @@ vi.mock('../src/services/reviewNoteDelivery.service.js', () => ({
 }));
 
 const { placeCall } = await import('../src/services/callOrchestrator.service.js');
-const { claimEligibleLead, markCalling, completeProcessing } = await import(
+const { claimEligibleLead, markCalling, completeProcessing, requeueRateLimitedCall } = await import(
   '../src/repositories/leadProcessing.repository.js'
 );
 const { recordCallAttempt, attachProviderCallId, markCallAttemptFailed } = await import(
@@ -83,6 +84,7 @@ function params(overrides: Record<string, unknown> = {}) {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(completeProcessing).mockResolvedValue(true);
+  vi.mocked(requeueRateLimitedCall).mockResolvedValue(true);
   vi.mocked(attachProviderCallId).mockResolvedValue({ id: 'call-1' } as never);
   vi.mocked(markCallAttemptFailed).mockResolvedValue({ id: 'call-1', leadId: 'lead-1' } as never);
   deliverCallNote.mockResolvedValue('sent');
@@ -160,5 +162,39 @@ describe('placeCall — reusable call-placement primitive', () => {
     expect(result).toMatchObject({ outcome: 'provider_failed', reason: 'auth' });
     expect(completeProcessing).toHaveBeenCalledWith('proc-1', 2, 'FAILED', expect.anything());
     expect(markCallAttemptFailed).toHaveBeenCalledWith('call-1', 'auth');
+  });
+
+  it('requeues a rate-limited (429) dial to ELIGIBLE for retry: never FAILED, no terminal note', async () => {
+    // A 429 is rejected outright, so the call was DEFINITELY not placed, but the
+    // failure is transient. The lead must be requeued (CALLING -> ELIGIBLE) for
+    // Guided Boost to re-offer and a later poll to re-dial, NOT finalised FAILED
+    // (which would permanently drop a dialable offer and mis-report call_failed).
+    const p = params({
+      retellResult: new RetellApiError('rate_limited', 'slow down', { path: '/x', status: 429 }),
+    });
+
+    const result = await placeCall(p);
+
+    expect(result).toMatchObject({ outcome: 'provider_rate_limited', reason: 'rate_limited' });
+    expect(requeueRateLimitedCall).toHaveBeenCalledWith('proc-1', 2);
+    expect(completeProcessing).not.toHaveBeenCalled();
+    // The attempt is resolved so a retry can open a fresh CallRecord, but no CRM
+    // failure note is delivered (a transient retry is not a terminal business result).
+    expect(markCallAttemptFailed).toHaveBeenCalledWith('call-1', 'rate_limited');
+    expect(deliverCallNote).not.toHaveBeenCalled();
+  });
+
+  it('falls back to FAILED when the rate-limit requeue CAS is lost (lead already moved on)', async () => {
+    vi.mocked(requeueRateLimitedCall).mockResolvedValue(false);
+    const p = params({
+      retellResult: new RetellApiError('rate_limited', 'slow down', { path: '/x', status: 429 }),
+    });
+
+    const result = await placeCall(p);
+
+    // CAS lost means the lead is no longer CALLING at the owned version; fall through
+    // to the permanent path, which is a safe (version-guarded) no-op if it also loses.
+    expect(result).toMatchObject({ outcome: 'provider_failed', reason: 'rate_limited' });
+    expect(completeProcessing).toHaveBeenCalledWith('proc-1', 2, 'FAILED', expect.anything());
   });
 });

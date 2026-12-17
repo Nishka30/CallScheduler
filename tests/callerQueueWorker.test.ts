@@ -7,6 +7,24 @@ import {
 import type { CallerQueuePollSummary } from '../src/services/callerQueue.service.js';
 import type { Env } from '../src/config/env.js';
 
+/** Builds a full poll summary from a partial, filling the batch counters. */
+function summary(over: Partial<CallerQueuePollSummary> = {}): CallerQueuePollSummary {
+  return {
+    enabled: true,
+    fetched: false,
+    received: 0,
+    prepared: 0,
+    dialed: 0,
+    duplicates: 0,
+    rejectedPhone: 0,
+    rateLimited: 0,
+    callingDisabled: 0,
+    terminalReported: 0,
+    expired: 0,
+    ...over,
+  };
+}
+
 vi.mock('../src/lib/prisma.js', () => ({
   prisma: { $queryRaw: vi.fn() },
   disconnectPrisma: vi.fn(),
@@ -46,9 +64,7 @@ afterEach(async () => {
 describe('CallerQueueWorker', () => {
   it('runs a poll cycle on start and reschedules the next', async () => {
     const sched = controllableScheduler();
-    const runPoll = vi.fn(() =>
-      Promise.resolve({ enabled: true, fetched: false } as CallerQueuePollSummary),
-    );
+    const runPoll = vi.fn(() => Promise.resolve(summary({ fetched: false })));
     const w = new CallerQueueWorker({ intervalMs: 30000, maxBackoffMs: 300000, runPoll, ...sched });
 
     w.start();
@@ -67,19 +83,26 @@ describe('CallerQueueWorker', () => {
     // itself simply re-invokes the idempotent poll — it never duplicates.
     const runPoll = vi
       .fn<() => Promise<CallerQueuePollSummary>>()
-      .mockResolvedValueOnce({
-        enabled: true,
-        fetched: true,
-        outcome: 'prepared',
-        callOutcome: 'call_initiated',
-        leadId: 'lead-1',
-      })
-      .mockResolvedValueOnce({
-        enabled: true,
-        fetched: true,
-        outcome: 'duplicate',
-        leadId: 'lead-1',
-      });
+      .mockResolvedValueOnce(
+        summary({
+          fetched: true,
+          received: 1,
+          prepared: 1,
+          dialed: 1,
+          outcome: 'prepared',
+          callOutcome: 'call_initiated',
+          leadId: 'lead-1',
+        }),
+      )
+      .mockResolvedValueOnce(
+        summary({
+          fetched: true,
+          received: 1,
+          duplicates: 1,
+          outcome: 'duplicate',
+          leadId: 'lead-1',
+        }),
+      );
     const w = new CallerQueueWorker({ intervalMs: 30000, maxBackoffMs: 300000, runPoll, ...sched });
 
     w.start();
@@ -95,7 +118,7 @@ describe('CallerQueueWorker', () => {
     const runPoll = vi
       .fn<() => Promise<CallerQueuePollSummary>>()
       .mockRejectedValueOnce(new Error('queue down'))
-      .mockResolvedValue({ enabled: true, fetched: false });
+      .mockResolvedValue(summary({ fetched: false }));
     const w = new CallerQueueWorker({ intervalMs: 30000, maxBackoffMs: 300000, runPoll, ...sched });
 
     w.start();

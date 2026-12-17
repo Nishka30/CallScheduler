@@ -1,7 +1,7 @@
 import { env, requireLeadApiKey, type Env } from '../../config/env.js';
 import { logger } from '../../lib/logger.js';
 import { classifyStatus, LeadApiError, sanitizeLeadApiPath } from '../leadApi/errors.js';
-import { parseQueueResponse, type QueueLead } from './callerQueue.schemas.js';
+import { parseQueueBatch, parseQueueResponse, type QueueLead } from './callerQueue.schemas.js';
 
 /**
  * Focused client for the Guided Boost caller queue (`GET /api/caller/queue`).
@@ -59,6 +59,19 @@ export class CallerQueueClient {
   async fetchQueue(): Promise<QueueLead | null> {
     const payload = await this.getJson(QUEUE_PATH);
     return parseQueueResponse(payload);
+  }
+
+  /**
+   * `GET /api/caller/queue` — returns EVERY open offer (Guided Boost sends up to
+   * 20, oldest first), each validated independently so one malformed offer never
+   * voids the batch. An empty queue yields `[]`. One request, one parse: the same
+   * endpoint as {@link fetchQueue}, but the whole page instead of only the head,
+   * so the ingestion worker processes all offers in a single cycle rather than
+   * head-of-line blocking on the oldest.
+   */
+  async fetchQueueBatch(): Promise<QueueLead[]> {
+    const payload = await this.getJson(QUEUE_PATH);
+    return parseQueueBatch(payload);
   }
 
   private async getJson(path: string): Promise<unknown> {

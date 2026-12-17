@@ -23,8 +23,13 @@ vi.mock('../src/repositories/appointmentRecord.repository.js', () => ({
   findLatestAppointmentForLead: vi.fn(),
 }));
 
-const { mapToGuidedBoostStatus, enqueueQueueFinalization, deliverQueueFinalStatus, buildFinalStatusRequest } =
-  await import('../src/services/guidedBoostStatus.service.js');
+const {
+  mapToGuidedBoostStatus,
+  enqueueQueueFinalization,
+  enqueuePreDialFinalStatus,
+  deliverQueueFinalStatus,
+  buildFinalStatusRequest,
+} = await import('../src/services/guidedBoostStatus.service.js');
 const { findByLeadId, markStatusReportPending, markStatusReportSent, markStatusReportFailed } =
   await import('../src/repositories/leadProcessing.repository.js');
 const { getLatestCallRecordByLead } = await import('../src/repositories/callRecord.repository.js');
@@ -69,6 +74,43 @@ beforeEach(() => {
   vi.mocked(markStatusReportPending).mockResolvedValue(true);
   vi.mocked(markStatusReportSent).mockResolvedValue();
   vi.mocked(markStatusReportFailed).mockResolvedValue();
+});
+
+// ---------------------------------------------------------------------------
+describe('enqueuePreDialFinalStatus — terminal reporting for a pre-dial dead end', () => {
+  const NOW = new Date('2026-11-15T09:00:00.000Z');
+
+  it('arms the terminal status immediately (no artifact wait) and returns true', async () => {
+    const ok = await enqueuePreDialFinalStatus('lead-7', 'not_attempted', 'invalid phone', {
+      now: () => NOW,
+    });
+
+    expect(ok).toBe(true);
+    expect(markStatusReportPending).toHaveBeenCalledWith('lead-7', 'not_attempted', 'invalid phone', NOW);
+  });
+
+  it('substitutes a non-empty reason when none is given (Guided Boost requires one)', async () => {
+    await enqueuePreDialFinalStatus('lead-8', 'call_failed', '   ', { now: () => NOW });
+
+    const reason = vi.mocked(markStatusReportPending).mock.calls[0]?.[2];
+    expect(typeof reason).toBe('string');
+    expect((reason as string).length).toBeGreaterThan(0);
+  });
+
+  it('refuses a status that is not a real Guided Boost final name and does not enqueue', async () => {
+    const ok = await enqueuePreDialFinalStatus('lead-9', 'bogus' as never, 'x');
+
+    expect(ok).toBe(false);
+    expect(markStatusReportPending).not.toHaveBeenCalled();
+  });
+
+  it('returns false and swallows a repository error (must never stall the ingestion loop)', async () => {
+    vi.mocked(markStatusReportPending).mockRejectedValueOnce(new Error('db down'));
+
+    const ok = await enqueuePreDialFinalStatus('lead-10', 'call_failed', 'provider refused');
+
+    expect(ok).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

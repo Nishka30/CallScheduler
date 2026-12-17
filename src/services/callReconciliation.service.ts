@@ -40,6 +40,15 @@ export interface CallReconcileConfig {
   eligibleBackstopMs: number;
   maxPerCycle: number;
   batchSize: number;
+  /**
+   * Whether Phase 3 (the ELIGIBLE backstop) may run. Defaults to true (the POLL
+   * deployment). The QUEUE deployment sets this false: there, `initiateCallForLead`
+   * would wrongly apply the poll-only `crm_route`/ownership gate and would never
+   * report the outcome back to Guided Boost, and GB re-offering + the in-poll
+   * crash-before-dispatch recovery already own ELIGIBLE re-dispatch. Phases 1 and 2
+   * (stuck CALLING -> NEEDS_REVIEW, stuck PROCESSING -> ELIGIBLE) remain safe and run.
+   */
+  eligibleBackstopEnabled?: boolean;
 }
 
 export interface CallReconcileSummary {
@@ -163,9 +172,11 @@ export class CallReconciliationSweeper {
       );
     }
 
-    // Phase 3: ELIGIBLE backstop -> orchestrator. Only when calling is enabled, so
-    // we never move work toward a dialler that will refuse and strand it.
-    if (this.config.callingEnabled) {
+    // Phase 3: ELIGIBLE backstop -> orchestrator. Only when calling is enabled (so we
+    // never move work toward a dialler that will refuse and strand it) AND the backstop
+    // is enabled (off in the QUEUE deployment, where GB re-offering + in-poll recovery
+    // own ELIGIBLE re-dispatch and `initiateCallForLead` would be the wrong path).
+    if (this.config.callingEnabled && this.config.eligibleBackstopEnabled !== false) {
       try {
         const eligible = await this.findEligibleNotCalled(
           new Date(nowMs - this.config.eligibleBackstopMs),
@@ -225,4 +236,34 @@ export function buildCallReconciliationSweeper(
     },
     { callInitiator: (leadId) => initiateCallForLead(leadId, { config, leadApiClient: client }) },
   );
+}
+
+/**
+ * Builds the QUEUE-mode call-reconciliation sweeper, or null when disabled.
+ *
+ * Runs ONLY the two crash-safe recovery phases for queue leads:
+ *   - Phase 1 (stuck CALLING -> NEEDS_REVIEW): a queue call whose terminal webhook
+ *     never arrived has an UNCERTAIN outcome, so it is surfaced for review and NEVER
+ *     auto-redialled. Guided Boost owns the eventual timeout of the offer.
+ *   - Phase 2 (stuck PROCESSING -> ELIGIBLE): a lead the process claimed but crashed
+ *     before dialling (no call was placed) is requeued, then re-dispatched by the
+ *     in-poll crash-before-dispatch recovery on the next Guided Boost offer.
+ *
+ * Phase 3 (the ELIGIBLE backstop) is DISABLED: `initiateCallForLead` is the poll
+ * path and would mis-gate a queue lead and skip Guided Boost status reporting.
+ * No `callInitiator` is wired, so the backstop could never dial even if it ran.
+ */
+export function buildQueueCallReconciliationSweeper(
+  config: Env = env,
+): CallReconciliationSweeper | null {
+  if (!config.LEAD_RECONCILE_ENABLED) return null;
+  return new CallReconciliationSweeper({
+    callingEnabled: config.RETELL_CALLING_ENABLED,
+    stuckCallingMs: config.LEAD_STUCK_CALLING_MS,
+    stuckProcessingMs: config.LEAD_STUCK_PROCESSING_MS,
+    eligibleBackstopMs: config.LEAD_ELIGIBLE_BACKSTOP_MS,
+    maxPerCycle: config.LEAD_RECONCILE_MAX_PER_CYCLE,
+    batchSize: config.LEAD_RECONCILE_BATCH_SIZE,
+    eligibleBackstopEnabled: false,
+  });
 }

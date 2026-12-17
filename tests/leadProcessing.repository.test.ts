@@ -52,6 +52,7 @@ const {
   markReviewNoteFailed,
   markCalling,
   requeueForRetry,
+  requeueRateLimitedCall,
   sanitizeErrorMessage,
 } = await import('../src/repositories/leadProcessing.repository.js');
 
@@ -382,6 +383,34 @@ describe('completeProcessing', () => {
     leadProcessing.updateMany.mockResolvedValue({ count: 0 });
 
     expect(await completeProcessing('id-1', 2, ProcessingStatus.COMPLETED)).toBe(false);
+  });
+});
+
+describe('requeueRateLimitedCall', () => {
+  it('requeues ONLY a CALLING lead at the owned version back to ELIGIBLE, releasing the claim', async () => {
+    leadProcessing.updateMany.mockResolvedValue({ count: 1 });
+
+    const ok = await requeueRateLimitedCall('id-1', 7);
+
+    expect(ok).toBe(true);
+    const call = leadProcessing.updateMany.mock.calls[0]![0] as {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    };
+    // Guarded by BOTH version AND status = CALLING (the only safe CALLING->ELIGIBLE path).
+    expect(call.where).toEqual({ id: 'id-1', version: 7, status: ProcessingStatus.CALLING });
+    expect(call.data.status).toBe(ProcessingStatus.ELIGIBLE);
+    expect(call.data.version).toEqual({ increment: 1 });
+    expect(call.data.claimedAt).toBeNull();
+    expect(call.data.claimedBy).toBeNull();
+  });
+
+  it('returns false when the lead is no longer CALLING at the owned version (CAS lost)', async () => {
+    // A webhook / reconciliation already moved the lead on, or the claim was taken
+    // over: the requeue must not fire, so the caller falls back to the safe path.
+    leadProcessing.updateMany.mockResolvedValue({ count: 0 });
+
+    expect(await requeueRateLimitedCall('id-1', 7)).toBe(false);
   });
 });
 

@@ -19,6 +19,7 @@ import {
   claimEligibleLead,
   markCalling,
   completeProcessing,
+  requeueRateLimitedCall,
   finalizeRejectedEligibleLead,
   finalizeHoldExpired,
 } from '../repositories/leadProcessing.repository.js';
@@ -69,6 +70,8 @@ export type OrchestratorOutcome =
   | 'call_initiated'
   /** Provider timeout / 5xx AFTER the request — the call may have happened; must reconcile. */
   | 'provider_uncertain'
+  /** Provider rate-limited (429) the dial — call NOT placed, transient; requeued ELIGIBLE for retry. */
+  | 'provider_rate_limited'
   /** Provider refused before dialling (auth/config/invalid destination/4xx). */
   | 'provider_failed';
 
@@ -623,6 +626,45 @@ async function handleDialFailure(
       metadata: { callRecordId, kind: safe.kind },
     });
     return { outcome: 'provider_uncertain', leadId, callRecordId, reason: error.kind };
+  }
+
+  // TRANSIENT rate-limit (429): the request was REJECTED, so the call was DEFINITELY
+  // not placed (no call_id, no webhook will ever arrive) — but the failure is
+  // temporary. Finalising FAILED and reporting a terminal `call_failed` to Guided
+  // Boost would permanently drop a dialable offer for a passing burst. Instead
+  // requeue the CALLING row straight back to ELIGIBLE (safe precisely because no
+  // call is in flight): GB keeps the offer open and re-offers it, and the next poll
+  // re-dials, bounded by the offer deadline. The requeue is a version+status CAS, so
+  // if the lead already moved on we fall through to the permanent path (a safe no-op).
+  if (error instanceof RetellApiError && error.kind === 'rate_limited') {
+    const requeued = await requeueRateLimitedCall(processingId, processingVersion);
+    if (requeued) {
+      // Resolve the attempt so a later retry can open a fresh CallRecord. No CRM
+      // note: a transient retry is not a terminal business result (unlike the
+      // permanent path below, which delivers a failure note via recordPreDialFailure).
+      try {
+        await markCallAttemptFailed(callRecordId, 'rate_limited');
+      } catch (resolveError) {
+        logger.warn(
+          { leadId, callRecordId, err: errName(resolveError) },
+          'call orchestrator: could not resolve attempt after rate-limit requeue; retry will reconcile',
+        );
+      }
+      await recordLifecycle({
+        leadId,
+        event: LifecycleEvent.CALL_FAILED,
+        status: LifecycleStatus.FAILED,
+        reason: 'provider_rate_limited',
+        detail: 'Provider rate-limited the dial (429); requeued ELIGIBLE for retry (no call placed)',
+        metadata: { callRecordId, kind: safe.kind },
+      });
+      logger.warn(
+        { leadId, callRecordId, ...safe },
+        'call orchestrator: provider rate-limited the dial; requeued ELIGIBLE for retry',
+      );
+      return { outcome: 'provider_rate_limited', leadId, callRecordId, reason: 'rate_limited' };
+    }
+    // CAS lost: the lead is no longer CALLING at the owned version. Fall through.
   }
 
   // Definitely not dialled (pre-flight refusal or a 4xx the provider rejected):

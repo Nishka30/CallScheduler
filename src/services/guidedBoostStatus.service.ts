@@ -188,6 +188,51 @@ export async function enqueueQueueFinalization(
   return { enqueued: true, status: mapped.status, waitMs };
 }
 
+/**
+ * Arms a terminal final status for a QUEUE lead that STOPPED BEFORE a Retell call
+ * was ever initiated (an invalid phone, or a provider that refused the request).
+ *
+ * Guided Boost keeps re-offering a lead until it receives a final status, so a
+ * pre-dial dead end must still be reported or the lead lingers in GB's queue until
+ * its deadline. There are no call artifacts to wait for (no call happened), so this
+ * is due immediately: the finalization sweep delivers it on its next pass via
+ * `deliverQueueFinalStatus`, with the same durability, retry and idempotency as a
+ * post-call final status.
+ *
+ * Idempotent and QUEUE-only: `markStatusReportPending` arms only when no
+ * finalization is already pending/sent/failed, so a re-offer of the same lead
+ * never double-reports. `status` must be a real GB final name (e.g.
+ * `not_attempted`, `call_failed`), and GB requires a non-empty `reason` for those.
+ * Never throws — a reporting hiccup must not stall the ingestion loop.
+ */
+export async function enqueuePreDialFinalStatus(
+  leadId: string,
+  status: GuidedBoostFinalStatus,
+  reason: string,
+  deps: GuidedBoostStatusDeps = {},
+): Promise<boolean> {
+  const now = deps.now ?? (() => new Date());
+  if (!isGuidedBoostFinalStatus(status)) {
+    logger.error({ leadId, status }, 'caller status: refusing to enqueue a non-GB pre-dial status');
+    return false;
+  }
+  const trimmed = reason.trim();
+  const safeReason = trimmed.length > 0 ? trimmed.slice(0, 200) : 'reported by caller before dial';
+  try {
+    const armed = await markStatusReportPending(leadId, status, safeReason, now());
+    if (armed) {
+      logger.info({ leadId, status }, 'caller status: pre-dial final status enqueued');
+    }
+    return armed;
+  } catch (err) {
+    logger.warn(
+      { leadId, status, err: err instanceof Error ? err.message : String(err) },
+      'caller status: could not enqueue pre-dial final status',
+    );
+    return false;
+  }
+}
+
 export interface DeliverResult {
   outcome: FinalStatusResult['outcome'] | 'invalid';
   status: string;

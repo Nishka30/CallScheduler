@@ -41,6 +41,13 @@ vi.mock('../src/services/leadLifecycle.service.js', async (orig) => {
   return { ...actual, recordLifecycle: vi.fn().mockResolvedValue(true) };
 });
 
+// Terminal pre-dial reporting is a durable side effect of the poll; its own
+// behaviour is unit-tested in guidedBoostStatus.service.test. Here it is stubbed
+// so the poll tests stay focused on ingestion/dialling.
+vi.mock('../src/services/guidedBoostStatus.service.js', () => ({
+  enqueuePreDialFinalStatus: vi.fn().mockResolvedValue(true),
+}));
+
 const { ingestQueueLead, runCallerQueuePoll, dialPreparedQueueLead, buildQueueCallContext } =
   await import('../src/services/callerQueue.service.js');
 const { findByLeadId, ingestQueueLeadProcessing, claimEligibleLead, markCalling } = await import(

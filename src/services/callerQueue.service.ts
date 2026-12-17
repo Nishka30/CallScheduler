@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ProcessingStatus } from '@prisma/client';
 import { env, requireRetellCallingEnabled, type Env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
-import { LeadSource } from '../lib/leadSource.js';
+import { LeadSource, isQueueSource } from '../lib/leadSource.js';
 import { CallerQueueClient } from '../integrations/guidedBoost/callerQueue.client.js';
 import type { QueueLead } from '../integrations/guidedBoost/callerQueue.schemas.js';
 import type { LeadDetail } from '../integrations/leadApi/schemas.js';
@@ -21,6 +21,8 @@ import {
 } from '../repositories/leadProcessing.repository.js';
 import { recordCallAttempt } from '../repositories/callRecord.repository.js';
 import { recordLifecycle, LifecycleEvent, LifecycleStatus } from './leadLifecycle.service.js';
+import { enqueuePreDialFinalStatus } from './guidedBoostStatus.service.js';
+import { mapWithConcurrency } from '../lib/concurrency.js';
 
 /**
  * Guided Boost queue ingestion (Step 3).
@@ -173,6 +175,33 @@ export async function ingestQueueLead(
   //    new attempt. We never downgrade or re-open the existing row.
   const existing = await findByLeadId(leadId);
   if (existing) {
+    // Crash-before-dispatch RECOVERY: a QUEUE row still ELIGIBLE on a LATER offer
+    // was prepared but never dialled (the process crashed between ingest and
+    // dispatch, or a prior dispatch errored). Guided Boost keeps re-offering an
+    // un-finalized lead with its phone, so we can safely re-dispatch it this cycle
+    // — no PII is stored at rest; the fresh offer carries the number. The
+    // ELIGIBLE->PROCESSING claim in the dial path is a version-CAS, so only ONE
+    // dispatch can ever win even if cycles overlap: re-preparing never double-dials.
+    // Every other existing state (CALLING/PROCESSING in flight, terminal, POLL,
+    // NEEDS_REVIEW) keeps the one-call guarantee and is skipped as a duplicate.
+    if (existing.status === ProcessingStatus.ELIGIBLE && isQueueSource(existing.source)) {
+      const verdict = readPhoneVerdict({ phone_e164: queueLead.phone, valid: true });
+      if (verdict.status === 'valid') {
+        logger.info(
+          { leadId },
+          'caller queue: recovering an undialled ELIGIBLE queue lead for re-dispatch',
+        );
+        return {
+          outcome: 'prepared',
+          leadId,
+          queueLead,
+          phoneE164: verdict.e164,
+          created: false,
+        };
+      }
+      // A phone that is no longer dialable falls through to the duplicate no-op;
+      // the existing SKIPPED/ELIGIBLE row and its reporting are left untouched.
+    }
     logger.info(
       { leadId, status: existing.status, source: existing.source },
       'caller queue: lead already in the workflow; skipping duplicate offer',
@@ -360,17 +389,72 @@ export async function dialPreparedQueueLead(
 export interface CallerQueuePollSummary {
   /** Whether the master switch allowed the cycle to run. */
   enabled: boolean;
-  /** Whether a lead was offered on this poll. */
+  /** Whether at least one lead was offered on this poll. */
   fetched: boolean;
-  /** The ingestion outcome for the offered lead, when one was offered. */
+  /** Total offers returned by Guided Boost this cycle (up to 20). */
+  received: number;
+  /** Offers that passed technical safety and reached the call path. */
+  prepared: number;
+  /** Offers Retell accepted this cycle (call_initiated). */
+  dialed: number;
+  /** Offers already seen (existing processing row) — skipped, never block the batch. */
+  duplicates: number;
+  /** Offers rejected for an invalid phone — reported terminal to Guided Boost. */
+  rejectedPhone: number;
+  /** Dials the provider rate-limited (429) — requeued ELIGIBLE for retry, NOT reported terminal. */
+  rateLimited: number;
+  /** Offers skipped because the master switch flipped mid-cycle. */
+  callingDisabled: number;
+  /** Terminal pre-dial statuses successfully enqueued to Guided Boost this cycle. */
+  terminalReported: number;
+  /** Prepared offers whose deadline passed before dispatch — not dialled (GB times them out). */
+  expired: number;
+  /** The ingestion outcome of the FIRST (oldest) offer — kept for back-compat. */
   outcome?: QueueIngestOutcome;
-  /** The call outcome when a prepared lead was dialled this cycle. */
+  /** The call outcome of the FIRST dialled offer — kept for back-compat. */
   callOutcome?: OrchestratorResult['outcome'];
+  /** The lead id of the FIRST offer — kept for back-compat. */
   leadId?: string;
 }
 
+function emptySummary(enabled: boolean, fetched: boolean): CallerQueuePollSummary {
+  return {
+    enabled,
+    fetched,
+    received: 0,
+    prepared: 0,
+    dialed: 0,
+    duplicates: 0,
+    rejectedPhone: 0,
+    rateLimited: 0,
+    callingDisabled: 0,
+    terminalReported: 0,
+    expired: 0,
+  };
+}
+
 /**
- * One queue poll cycle: fetch → validate → ingest the offered lead (if any).
+ * Reads the whole batch of open offers. Prefers `fetchQueueBatch` (all offers);
+ * falls back to the single-offer `fetchQueue` for a client that predates batch
+ * support, so existing callers and tests keep working.
+ */
+async function fetchOffers(client: CallerQueueClient): Promise<QueueLead[]> {
+  const batchFetch = (client as { fetchQueueBatch?: () => Promise<QueueLead[]> }).fetchQueueBatch;
+  if (typeof batchFetch === 'function') {
+    return batchFetch.call(client);
+  }
+  const one = await client.fetchQueue();
+  return one ? [one] : [];
+}
+
+/**
+ * One queue poll cycle: fetch the WHOLE batch of open offers → validate → ingest
+ * and dial EACH offer. Guided Boost returns up to 20 open offers per poll and
+ * re-offers an in-flight lead until it receives a final status, so consuming only
+ * the head (the previous behaviour) let the oldest re-offered lead block the 19
+ * behind it until they expired at their 10-minute deadline. Here every offer is
+ * processed: a duplicate or a malformed offer is accounted for and skipped, never
+ * allowed to stall the offers behind it.
  *
  * The master switch is checked first so a disabled system performs no external
  * request and no ingestion at all.
@@ -384,32 +468,189 @@ export async function runCallerQueuePoll(
     requireRetellCallingEnabled(config);
   } catch {
     logger.debug('caller queue: calling disabled; skipping queue poll');
-    return { enabled: false, fetched: false };
+    return emptySummary(false, false);
   }
 
   const client = deps.queueClient ?? new CallerQueueClient({}, config);
-  const queueLead = await client.fetchQueue();
-  if (!queueLead) {
-    return { enabled: true, fetched: false };
+  const offers = await fetchOffers(client);
+  if (offers.length === 0) {
+    return emptySummary(true, false);
   }
 
-  const result = await ingestQueueLead(queueLead, deps);
+  const summary = emptySummary(true, true);
+  summary.received = offers.length;
 
-  // Only a freshly PREPARED lead is dialled. duplicate/rejected_phone/
-  // calling_disabled stop here (no second claim, no second call).
-  if (result.outcome !== 'prepared' || !result.queueLead || result.phoneE164 === undefined) {
-    return { enabled: true, fetched: true, outcome: result.outcome, leadId: result.leadId };
+  // Phase A — INGEST every offer first (fast, DB-only, no network). This is where
+  // the batch is drained: a duplicate, rejected or malformed offer is accounted
+  // for and set aside, never allowed to block the offers behind it. Ingestion runs
+  // sequentially so the back-compat "first offer" summary fields are deterministic
+  // and so the offers are persisted in Guided Boost's oldest-first order.
+  const toDial: PreparedDial[] = [];
+  for (const offer of offers) {
+    try {
+      const prepared = await ingestOffer(offer, deps, summary);
+      if (prepared) {
+        toDial.push(prepared);
+      }
+    } catch (err) {
+      logger.error(
+        { leadId: offer.leadId, err: err instanceof Error ? err.message : String(err) },
+        'caller queue: an offer failed to ingest; continuing with the rest of the batch',
+      );
+    }
   }
 
-  const call = await dialPreparedQueueLead(
-    { leadId: result.leadId, queueLead: result.queueLead, phoneE164: result.phoneE164 },
-    deps,
+  // Phase B — DISPATCH the dials with bounded concurrency. Separating this from
+  // ingestion means a slow Retell request never blocks ingesting (or dialling) the
+  // offers behind it, and the concurrency cap keeps dial-initiation bursts bounded.
+  await mapWithConcurrency(toDial, config.CALLER_MAX_CONCURRENCY, (prepared) =>
+    dispatchDial(prepared, deps, summary),
   );
-  return {
-    enabled: true,
-    fetched: true,
-    outcome: result.outcome,
-    callOutcome: call.outcome,
-    leadId: result.leadId,
-  };
+
+  return summary;
+}
+
+/** A fully-validated offer ready to dial, carried in memory only (no PII at rest). */
+interface PreparedDial {
+  leadId: string;
+  queueLead: QueueLead;
+  phoneE164: string;
+}
+
+/**
+ * Ingests a single offer and folds its outcome into the cycle summary. Returns a
+ * {@link PreparedDial} for an offer that passed technical safety (to be dialled in
+ * Phase B), or `null` for a duplicate/rejected/disabled offer. A rejected phone is
+ * reported terminal to Guided Boost here, before any dial, so GB stops re-offering
+ * an un-dialable lead.
+ */
+async function ingestOffer(
+  offer: QueueLead,
+  deps: CallerQueueDeps,
+  summary: CallerQueuePollSummary,
+): Promise<PreparedDial | null> {
+  const result = await ingestQueueLead(offer, deps);
+
+  // Back-compat: expose the first offer's ingestion outcome at the top level.
+  if (summary.outcome === undefined) {
+    summary.outcome = result.outcome;
+    summary.leadId = result.leadId;
+  }
+
+  switch (result.outcome) {
+    case 'duplicate':
+      summary.duplicates += 1;
+      return null;
+    case 'calling_disabled':
+      summary.callingDisabled += 1;
+      return null;
+    case 'rejected_phone':
+      summary.rejectedPhone += 1;
+      // An unusable phone is a dead end GB must hear about, or it re-offers the
+      // lead until the deadline. GB requires a reason for not_attempted.
+      await reportPreDialTerminal(
+        result.leadId,
+        'not_attempted',
+        result.reason ?? 'phone number failed E.164 validation',
+        deps,
+        summary,
+      );
+      return null;
+    case 'prepared':
+      break;
+  }
+
+  if (!result.queueLead || result.phoneE164 === undefined) {
+    return null;
+  }
+
+  summary.prepared += 1;
+  return { leadId: result.leadId, queueLead: result.queueLead, phoneE164: result.phoneE164 };
+}
+
+/**
+ * Dials one prepared offer and folds the call outcome into the cycle summary.
+ * Isolated: a thrown error here is logged and swallowed so a single bad dial can
+ * never abort the concurrent dispatch of the rest of the batch. A permanent
+ * pre-dial provider refusal is reported terminal to Guided Boost; an UNCERTAIN
+ * outcome is deliberately NOT reported — a call may be in flight and the
+ * webhook/reconciliation path owns its eventual outcome (never a blind redial).
+ */
+async function dispatchDial(
+  prepared: PreparedDial,
+  deps: CallerQueueDeps,
+  summary: CallerQueuePollSummary,
+): Promise<void> {
+  try {
+    // Expired-offer guard. Guided Boost returns only OPEN offers, but Phase A
+    // ingestion + bounded Phase B dispatch take time, so an offer can cross its
+    // `callBeforeAt` deadline between fetch and dial. Dialling past the deadline
+    // would risk a call GB has already timed out. We skip the dial and report
+    // NOTHING: `timed_out` is a Guided-Boost-set status (not in the caller's final
+    // vocabulary), and reporting `not_attempted` would wrongly claim a caller
+    // decision. The ELIGIBLE row is left intact; GB stops offering once its own
+    // deadline sweep sets `timed_out`.
+    const deadline = prepared.queueLead.callBeforeAt;
+    if (deadline) {
+      const nowTs = (deps.now ?? (() => new Date()))();
+      if (deadline.getTime() <= nowTs.getTime()) {
+        summary.expired += 1;
+        logger.info(
+          { leadId: prepared.leadId, callBeforeAt: deadline.toISOString() },
+          'caller queue: offer deadline passed before dispatch; not dialling (GB will time it out)',
+        );
+        return;
+      }
+    }
+
+    const call = await dialPreparedQueueLead(prepared, deps);
+    if (summary.callOutcome === undefined) {
+      summary.callOutcome = call.outcome;
+    }
+    if (call.outcome === 'call_initiated') {
+      summary.dialed += 1;
+    } else if (call.outcome === 'provider_rate_limited') {
+      // Transient 429: the orchestrator already requeued the lead ELIGIBLE. Do NOT
+      // report a terminal status — Guided Boost keeps the offer open and re-offers
+      // it, and the next poll re-dials. Counted separately so the summary stays
+      // honest (neither a dial nor a permanent failure).
+      summary.rateLimited += 1;
+      logger.info(
+        { leadId: prepared.leadId },
+        'caller queue: dial rate-limited; requeued for retry (GB re-offers), not reported terminal',
+      );
+    } else if (call.outcome === 'provider_failed') {
+      await reportPreDialTerminal(
+        prepared.leadId,
+        'call_failed',
+        `provider refused before dialling: ${call.reason ?? 'unknown'}`,
+        deps,
+        summary,
+      );
+    }
+  } catch (err) {
+    logger.error(
+      { leadId: prepared.leadId, err: err instanceof Error ? err.message : String(err) },
+      'caller queue: a dial failed; continuing with the rest of the batch',
+    );
+  }
+}
+
+/** Best-effort durable terminal report for a pre-dial dead end. Never throws. */
+async function reportPreDialTerminal(
+  leadId: string,
+  status: 'not_attempted' | 'call_failed',
+  reason: string,
+  deps: CallerQueueDeps,
+  summary: CallerQueuePollSummary,
+): Promise<void> {
+  const reported = await enqueuePreDialFinalStatus(
+    leadId,
+    status,
+    reason,
+    deps.now ? { now: deps.now } : {},
+  );
+  if (reported) {
+    summary.terminalReported += 1;
+  }
 }

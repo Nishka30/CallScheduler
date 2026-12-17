@@ -482,6 +482,16 @@ const envSchema = z.object({
     .min(60_000)
     .max(86_400_000)
     .default(300_000),
+
+  /**
+   * Maximum number of outbound dials dispatched concurrently within one queue
+   * poll cycle. The poll ingests every offer first (fast, no network), then fans
+   * the dials out up to this cap, so one slow Retell request never blocks the
+   * offers behind it. Bounds dial-initiation concurrency, not the number of live
+   * Retell calls (that is Guided Boost's deadline plus Retell's own account
+   * limits). Default 5.
+   */
+  CALLER_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(5),
 });
 
 export type Env = z.infer<typeof envSchema>;

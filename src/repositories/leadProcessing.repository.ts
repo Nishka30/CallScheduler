@@ -571,6 +571,42 @@ export async function requeueForRetry(
   return count === 1;
 }
 
+/**
+ * Requeues a CALLING lead straight back to ELIGIBLE after a provider refusal that
+ * is KNOWN not to have placed a call — specifically a 429 rate-limit, where Retell
+ * rejected the create-call request outright (no `call_id`, so no webhook will ever
+ * arrive for it).
+ *
+ * This is the ONLY CALLING -> ELIGIBLE transition in the system, and it is safe
+ * ONLY for that known-not-placed, transient case: the uncertain path (timeout/5xx)
+ * deliberately stays CALLING for reconciliation because a call MIGHT be in flight.
+ * Guarded by BOTH the owner's `version` (so a claim that was taken over cannot
+ * requeue) AND `status = CALLING` (so a webhook/reconciliation that already moved
+ * the lead on wins). Returns true only when exactly one row was requeued.
+ *
+ * Requeuing to ELIGIBLE (not FAILED) means Guided Boost keeps the offer open and
+ * re-offers it, and the next poll — or the ELIGIBLE backstop — re-dials it, so a
+ * transient rate-limit never permanently drops a dialable offer. The retry is
+ * naturally bounded by the offer's `callBeforeAt` deadline.
+ */
+export async function requeueRateLimitedCall(
+  id: string,
+  expectedVersion: number,
+): Promise<boolean> {
+  const { count } = await prisma.leadProcessing.updateMany({
+    where: { id, version: expectedVersion, status: ProcessingStatus.CALLING },
+    data: {
+      status: ProcessingStatus.ELIGIBLE,
+      version: { increment: 1 },
+      claimedAt: null,
+      claimedBy: null,
+      lastError: 'rate_limited: provider refused the dial (429); requeued for retry',
+    },
+  });
+
+  return count === 1;
+}
+
 /** Looks up a single lead's processing state. */
 export async function findByLeadId(leadId: string): Promise<LeadProcessing | null> {
   return prisma.leadProcessing.findUnique({ where: { leadId } });

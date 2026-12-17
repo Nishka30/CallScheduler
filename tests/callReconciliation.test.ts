@@ -1,8 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CallReconciliationSweeper,
+  buildQueueCallReconciliationSweeper,
   type CallReconcileConfig,
 } from '../src/services/callReconciliation.service.js';
+import { parseEnv } from '../src/config/env.js';
+
+function env(overrides: Record<string, string> = {}) {
+  return parseEnv({
+    DATABASE_URL: 'postgresql://u:p@localhost:5432/db',
+    RETELL_CALLING_ENABLED: 'true',
+    ...overrides,
+  });
+}
 
 const NOW = new Date('2026-10-01T12:00:00.000Z').getTime();
 
@@ -99,6 +109,26 @@ describe('CallReconciliationSweeper', () => {
     expect(callInitiator).not.toHaveBeenCalled();
   });
 
+  it('skips the ELIGIBLE backstop when eligibleBackstopEnabled is false, but still runs phases 1 and 2 (QUEUE mode)', async () => {
+    // In the QUEUE deployment, GB re-offering + the in-poll recovery owns ELIGIBLE
+    // re-dispatch, and `initiateCallForLead` would wrongly apply the poll-only gate
+    // and never report to GB. So the backstop must be off, while stuck CALLING and
+    // stuck PROCESSING recovery (safe, no redial / requeue-only) still run.
+    findStuckCalling.mockResolvedValue([lead({ id: 'pc', leadId: 'lc' })]);
+    findStuckProcessing.mockResolvedValue([lead({ id: 'pp', leadId: 'lp' })]);
+    findEligibleNotCalled.mockResolvedValue([lead({ id: 'pe', leadId: 'le' })]);
+
+    const summary = await sweeper(cfg({ eligibleBackstopEnabled: false })).runSweep();
+
+    expect(reconcileStuckCalling).toHaveBeenCalledWith('pc', 2, new Date(NOW));
+    expect(requeueStuckProcessing).toHaveBeenCalledWith('pp', 2, new Date(NOW));
+    expect(findEligibleNotCalled).not.toHaveBeenCalled();
+    expect(callInitiator).not.toHaveBeenCalled();
+    expect(summary.reconciledCalling).toBe(1);
+    expect(summary.requeuedProcessing).toBe(1);
+    expect(summary.eligibleBackstop).toBe(0);
+  });
+
   it('counts a lost CAS race without erroring', async () => {
     findStuckCalling.mockResolvedValue([lead()]);
     reconcileStuckCalling.mockResolvedValue(false);
@@ -117,5 +147,17 @@ describe('CallReconciliationSweeper', () => {
 
     expect(summary.errors).toBeGreaterThanOrEqual(1);
     expect(requeueStuckProcessing).toHaveBeenCalled(); // processing phase still ran
+  });
+});
+
+describe('buildQueueCallReconciliationSweeper — feature flag', () => {
+  it('returns null when LEAD_RECONCILE_ENABLED is false', () => {
+    expect(buildQueueCallReconciliationSweeper(env())).toBeNull();
+  });
+
+  it('builds a sweeper when LEAD_RECONCILE_ENABLED is true', () => {
+    expect(buildQueueCallReconciliationSweeper(env({ LEAD_RECONCILE_ENABLED: 'true' }))).toBeInstanceOf(
+      CallReconciliationSweeper,
+    );
   });
 });

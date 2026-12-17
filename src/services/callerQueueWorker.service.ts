@@ -5,6 +5,7 @@ import { runCallerQueuePoll, type CallerQueuePollSummary } from './callerQueue.s
 import { buildStatusReconciliationSweeper } from './statusReconciliation.service.js';
 import { buildDeadlineMonitorSweeper } from './deadlineMonitor.service.js';
 import { buildFinalizationSweeper } from './queueFinalization.service.js';
+import { buildQueueCallReconciliationSweeper } from './callReconciliation.service.js';
 
 /**
  * Background worker that polls the Guided Boost caller queue on a timer when
@@ -206,12 +207,30 @@ export function startCallerQueueWorker(config: Env = env): CallerQueueWorker | n
   // is actually sent), so it always runs with the queue worker — not behind a flag.
   const finalizationSweeper = buildFinalizationSweeper(config);
 
+  // Crash recovery (QUEUE mode, behind LEAD_RECONCILE_ENABLED): recovers leads
+  // stranded by a crash/missed webhook. Phase 1 surfaces a stuck CALLING call for
+  // review without redialling (uncertain outcome); Phase 2 requeues a stuck
+  // PROCESSING lead to ELIGIBLE so the next GB offer re-dispatches it. The ELIGIBLE
+  // backstop is OFF here (poll-only path), so this can never mis-gate or double-dial.
+  const callReconcileSweeper = buildQueueCallReconciliationSweeper(config);
+  if (callReconcileSweeper) {
+    logger.info(
+      {
+        stuckCallingMs: config.LEAD_STUCK_CALLING_MS,
+        stuckProcessingMs: config.LEAD_STUCK_PROCESSING_MS,
+      },
+      'caller queue worker: crash-recovery reconciliation enabled (stuck CALLING/PROCESSING)',
+    );
+  }
+
   const sweeps: Array<{ label: string; run: () => Promise<unknown> }> = [];
   if (deadlineMonitor)
     sweeps.push({ label: 'deadline monitor', run: () => deadlineMonitor.runSweep() });
   sweeps.push({ label: 'finalization', run: () => finalizationSweeper.runSweep() });
   if (statusSweeper)
     sweeps.push({ label: 'status reconciliation', run: () => statusSweeper.runSweep() });
+  if (callReconcileSweeper)
+    sweeps.push({ label: 'crash recovery', run: () => callReconcileSweeper.runSweep() });
 
   const runSweep =
     sweeps.length > 0
