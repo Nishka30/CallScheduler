@@ -4,7 +4,9 @@ import prettier from 'eslint-config-prettier';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'coverage/**', 'node_modules/**', 'prisma/migrations/**'],
+    // watchdog/** is a self-contained package with its own toolchain and lint
+    // gate; the root lint must not descend into it (nor its build output).
+    ignores: ['dist/**', 'coverage/**', 'node_modules/**', 'prisma/migrations/**', 'watchdog/**'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
