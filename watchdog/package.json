@@ -1,0 +1,40 @@
+{
+  "name": "calling-ops-watchdog",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent, read-only external monitor for the AI calling operation (CallScheduler + Inbound + Guided Boost queue). Alerts a human when calling has silently stopped. Deliberately has ZERO code or runtime dependency on CallScheduler or Inbound.",
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run lint && npm run test && npm run build"
+  },
+  "dependencies": {
+    "pino": "^9.6.0",
+    "zod": "^3.24.2"
+  },
+  "optionalDependencies": {
+    "nodemailer": "^6.9.16"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.23.0",
+    "@types/node": "^22.13.14",
+    "@types/nodemailer": "^6.4.17",
+    "eslint": "^9.23.0",
+    "pino-pretty": "^13.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.28.0",
+    "vitest": "^3.0.9"
+  }
+}

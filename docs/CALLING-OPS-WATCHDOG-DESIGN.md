@@ -1,10 +1,12 @@
 # Calling Operations Watchdog — Design (independent external monitor)
 
-> **Status:** design only. No service is built, deployed, or wired here. This
-> document specifies an independent watchdog to be implemented later as its own
-> standalone service. It describes a **read-only** monitor: it never places a call,
-> never writes to Guided Boost or any CRM, never changes CallScheduler or Inbound
-> state, and never touches Retell.
+> **Status:** IMPLEMENTED in [`../watchdog/`](../watchdog/) (standalone package, its
+> own toolchain, zero code dependency on CallScheduler). This document is the design
+> it was built from; see [`../watchdog/README.md`](../watchdog/README.md) for setup,
+> deployment, and the staging-validation checklist. It is a **read-only** monitor: it
+> never places a call, never writes to Guided Boost or any CRM, never changes
+> CallScheduler or Inbound state, and never touches Retell. Nothing has been deployed
+> or connected to production, and no live email credentials are configured.
 
 ## 1. Why this exists (and why it must be independent)
 
