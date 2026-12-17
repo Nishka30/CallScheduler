@@ -1474,3 +1474,53 @@ export async function countByStatus(): Promise<Record<string, number>> {
   const rows = await prisma.leadProcessing.groupBy({ by: ['status'], _count: { _all: true } });
   return Object.fromEntries(rows.map((row) => [row.status, row._count._all]));
 }
+
+// ---------------------------------------------------------------------------
+// Observability aggregates (privacy-safe COUNTS only — never any lead field).
+// Cheap point-in-time queries used by the queue health snapshot + alert checks.
+// ---------------------------------------------------------------------------
+
+/** QUEUE-only counts per processing status (e.g. ELIGIBLE backlog, CALLING in flight). */
+export async function countQueueByStatus(): Promise<Record<string, number>> {
+  const rows = await prisma.leadProcessing.groupBy({
+    by: ['status'],
+    where: { source: LeadSource.QUEUE },
+    _count: { _all: true },
+  });
+  return Object.fromEntries(rows.map((row) => [row.status, row._count._all]));
+}
+
+/** QUEUE final-status reporting backlog: how many are pending vs. failed delivery. */
+export async function countQueueStatusReports(): Promise<{ pending: number; failed: number }> {
+  const rows = await prisma.leadProcessing.groupBy({
+    by: ['statusReportStatus'],
+    where: { source: LeadSource.QUEUE, statusReportStatus: { in: ['pending', 'failed'] } },
+    _count: { _all: true },
+  });
+  let pending = 0;
+  let failed = 0;
+  for (const row of rows) {
+    if (row.statusReportStatus === 'pending') pending = row._count._all;
+    else if (row.statusReportStatus === 'failed') failed = row._count._all;
+  }
+  return { pending, failed };
+}
+
+/** How many CALLING leads look stuck (no terminal webhook since `olderThan`). */
+export async function countStuckCalling(olderThan: Date): Promise<number> {
+  return prisma.leadProcessing.count({
+    where: { status: ProcessingStatus.CALLING, lastAttemptAt: { lte: olderThan } },
+  });
+}
+
+/** How many QUEUE terminal rows are still missing their final-status report (backfill backlog). */
+export async function countQueueTerminalsAwaitingReport(olderThan: Date): Promise<number> {
+  return prisma.leadProcessing.count({
+    where: {
+      source: LeadSource.QUEUE,
+      status: { in: [ProcessingStatus.SKIPPED, ProcessingStatus.FAILED] },
+      statusReportStatus: null,
+      updatedAt: { lte: olderThan },
+    },
+  });
+}

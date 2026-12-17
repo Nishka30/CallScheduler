@@ -7,6 +7,7 @@ import { buildDeadlineMonitorSweeper } from './deadlineMonitor.service.js';
 import { buildFinalizationSweeper } from './queueFinalization.service.js';
 import { buildTerminalReportBackfillSweeper } from './terminalReportBackfill.service.js';
 import { buildQueueCallReconciliationSweeper } from './callReconciliation.service.js';
+import { reportQueueHealth } from './queueObservability.service.js';
 
 /**
  * Background worker that polls the Guided Boost caller queue on a timer when
@@ -246,6 +247,12 @@ export function startCallerQueueWorker(config: Env = env): CallerQueueWorker | n
     sweeps.push({ label: 'status reconciliation', run: () => statusSweeper.runSweep() });
   if (callReconcileSweeper)
     sweeps.push({ label: 'crash recovery', run: () => callReconcileSweeper.runSweep() });
+  // Observability (always on, counts only): log a privacy-safe queue health snapshot
+  // and any alert conditions at the end of the cycle, reflecting post-sweep state.
+  sweeps.push({
+    label: 'queue health',
+    run: () => reportQueueHealth(config.LEAD_STUCK_CALLING_MS, config.CALLER_STATUS_RETRY_BACKOFF_MS),
+  });
 
   const runSweep =
     sweeps.length > 0
