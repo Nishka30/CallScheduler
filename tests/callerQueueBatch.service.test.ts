@@ -129,6 +129,56 @@ describe('runCallerQueuePoll — batch ingestion', () => {
     expect(summary).toMatchObject({ received: 3, dialed: 2, duplicates: 1 });
   });
 
+  it('the SAME leadId offered twice in one batch is dialled once; the repeat is a duplicate', async () => {
+    // Guided Boost can include the same open lead more than once in a single
+    // batch. The unique-leadId ingest (P2002 -> created:false) must make the
+    // second appearance a no-op so the lead is never dialled twice.
+    const seen = new Set<string>();
+    vi.mocked(ingestQueueLeadProcessing).mockImplementation((input: { leadId: string }) => {
+      const created = !seen.has(input.leadId);
+      seen.add(input.leadId);
+      return Promise.resolve({
+        record: { id: `proc-${input.leadId}`, status: ProcessingStatus.ELIGIBLE },
+        created,
+      } as never);
+    });
+
+    const summary = await runCallerQueuePoll({
+      ...deps(),
+      queueClient: batchClient([
+        queueLead({ leadId: 'dup' }),
+        queueLead({ leadId: 'dup' }),
+        queueLead({ leadId: 'other' }),
+      ]),
+    });
+
+    // 'dup' dialled exactly once, 'other' once; the second 'dup' is a duplicate.
+    expect(placeCall).toHaveBeenCalledTimes(2);
+    expect(summary).toMatchObject({ received: 3, dialed: 2, duplicates: 1 });
+  });
+
+  it('an unexpected throw from one dial never aborts the rest of the batch', async () => {
+    // Defence in depth for the bounded-concurrency pool: even if a dial throws
+    // (rather than resolving with an outcome), the other offers must still be
+    // dialled and the poll must resolve, not reject.
+    vi.mocked(placeCall).mockImplementation((params: { leadId: string }) => {
+      if (params.leadId === 'boom') throw new Error('unexpected dial failure');
+      return Promise.resolve({ outcome: 'call_initiated', leadId: params.leadId } as never);
+    });
+
+    const summary = await runCallerQueuePoll({
+      ...deps(),
+      queueClient: batchClient([
+        queueLead({ leadId: 'ok-1' }),
+        queueLead({ leadId: 'boom' }),
+        queueLead({ leadId: 'ok-2' }),
+      ]),
+    });
+
+    expect(placeCall).toHaveBeenCalledTimes(3); // every offer attempted
+    expect(summary).toMatchObject({ received: 3, dialed: 2 }); // the two good ones dialled
+  });
+
   it('reports not_attempted to Guided Boost for an invalid-phone offer, and keeps dialling the rest', async () => {
     const summary = await runCallerQueuePoll({
       ...deps(),

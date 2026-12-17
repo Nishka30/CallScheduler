@@ -64,4 +64,34 @@ describe('mapWithConcurrency', () => {
     const out = await mapWithConcurrency([1, 2], 0, (n) => Promise.resolve(n));
     expect(out).toEqual([1, 2]);
   });
+
+  it('attempts every item even when one task rejects, then throws an AggregateError', async () => {
+    const attempted: number[] = [];
+    const run = mapWithConcurrency([1, 2, 3, 4], 2, async (n) => {
+      attempted.push(n);
+      await Promise.resolve();
+      if (n === 2) throw new Error('boom');
+      return n * 10;
+    });
+    await expect(run).rejects.toBeInstanceOf(AggregateError);
+    // The one failing task must NOT strand the rest of the batch: all four ran.
+    expect(attempted.sort((a, b) => a - b)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('aggregates every failure when several tasks reject', async () => {
+    const run = mapWithConcurrency([1, 2, 3, 4], 2, async (n) => {
+      await Promise.resolve();
+      if (n % 2 === 0) throw new Error(`fail-${String(n)}`);
+      return n;
+    });
+    await run.then(
+      () => {
+        throw new Error('expected rejection');
+      },
+      (err: unknown) => {
+        expect(err).toBeInstanceOf(AggregateError);
+        expect((err as AggregateError).errors).toHaveLength(2);
+      },
+    );
+  });
 });
