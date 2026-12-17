@@ -656,7 +656,14 @@ async function handleDialFailure(
         status: LifecycleStatus.FAILED,
         reason: 'provider_rate_limited',
         detail: 'Provider rate-limited the dial (429); requeued ELIGIBLE for retry (no call placed)',
-        metadata: { callRecordId, kind: safe.kind },
+        metadata: {
+          callRecordId,
+          kind: safe.kind,
+          // Surface the provider's advised backoff (from Retry-After) so operators
+          // can see sustained rate-limiting; the queue re-offer cadence governs the
+          // actual re-dial timing today.
+          ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
+        },
       });
       logger.warn(
         { leadId, callRecordId, ...safe },

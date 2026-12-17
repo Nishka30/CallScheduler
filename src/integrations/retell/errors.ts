@@ -37,17 +37,24 @@ export class RetellApiError extends Error {
   readonly kind: RetellFailureKind;
   readonly status?: number;
   readonly path: string;
+  /**
+   * Provider-advised minimum delay before retrying, in milliseconds, parsed from
+   * the `Retry-After` response header on a 429. Undefined when the provider gave
+   * no hint. Advisory only: the caller decides whether and when to retry.
+   */
+  readonly retryAfterMs?: number;
 
   constructor(
     kind: RetellFailureKind,
     message: string,
-    options: { status?: number; path: string; cause?: unknown },
+    options: { status?: number; path: string; cause?: unknown; retryAfterMs?: number },
   ) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'RetellApiError';
     this.kind = kind;
     this.path = options.path;
     if (options.status !== undefined) this.status = options.status;
+    if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
   }
 
   /**
@@ -75,6 +82,30 @@ export function classifyStatus(status: number): RetellFailureKind {
   return 'client';
 }
 
+/**
+ * Parses an HTTP `Retry-After` header value into a non-negative delay in
+ * milliseconds relative to `now` (RFC 7231 §7.1.3). Accepts either delta-seconds
+ * (an integer) or an HTTP-date. A past date clamps to 0 (retry now), never a
+ * negative delay. Returns undefined when the value is absent or unparseable, so
+ * the caller can tell "no hint" from "retry immediately".
+ */
+export function parseRetryAfterMs(value: string | null, now: Date): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+
+  // delta-seconds: an integer count of seconds. (Spec says non-negative; a
+  // negative value is clamped to 0 rather than treated as "no hint".)
+  if (/^-?\d+$/.test(trimmed)) {
+    return Math.max(0, Number(trimmed) * 1000);
+  }
+
+  // Otherwise an HTTP-date giving the absolute instant to retry at.
+  const whenMs = Date.parse(trimmed);
+  if (Number.isNaN(whenMs)) return undefined;
+  return Math.max(0, whenMs - now.getTime());
+}
+
 /** Safe, structured, PII-free fields describing a `RetellApiError` for logs. */
 export interface SafeRetellErrorInfo {
   kind: RetellFailureKind;
@@ -85,6 +116,8 @@ export interface SafeRetellErrorInfo {
   uncertain: boolean;
   /** No external request was made (pure pre-flight refusal). */
   preflight: boolean;
+  /** Provider-advised retry delay (ms), from a 429 `Retry-After`. Omitted if none. */
+  retryAfterMs?: number;
 }
 
 /**
@@ -98,5 +131,6 @@ export function describeRetellError(error: RetellApiError): SafeRetellErrorInfo 
     path: error.path,
     uncertain: error.uncertain,
     preflight: error.preflight,
+    ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
   };
 }

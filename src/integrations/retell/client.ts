@@ -6,7 +6,7 @@ import {
   type RetellConfig,
 } from '../../config/env.js';
 import { logger } from '../../lib/logger.js';
-import { classifyStatus, RetellApiError } from './errors.js';
+import { classifyStatus, parseRetryAfterMs, RetellApiError } from './errors.js';
 import {
   createPhoneCallResponseSchema,
   retellErrorBodySchema,
@@ -163,11 +163,20 @@ export class RetellClient {
     }
 
     if (!response.ok) {
-      throw new RetellApiError(
-        classifyStatus(response.status),
-        `Retell create-call returned ${String(response.status)}${await describeErrorBody(response)}`,
-        { status: response.status, path: CREATE_CALL_PATH },
-      );
+      const kind = classifyStatus(response.status);
+      const message = `Retell create-call returned ${String(response.status)}${await describeErrorBody(response)}`;
+      // Capture the provider's Retry-After hint on a rate-limit so the caller can
+      // honour the advised backoff. Advisory only — the request was rejected, so
+      // no call was placed.
+      const retryAfterMs =
+        kind === 'rate_limited'
+          ? parseRetryAfterMs(response.headers.get('retry-after'), new Date())
+          : undefined;
+      throw new RetellApiError(kind, message, {
+        status: response.status,
+        path: CREATE_CALL_PATH,
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      });
     }
 
     let payload: unknown;

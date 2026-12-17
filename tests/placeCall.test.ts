@@ -49,7 +49,15 @@ vi.mock('../src/services/reviewNoteDelivery.service.js', () => ({
   enqueueReviewNote: vi.fn().mockResolvedValue(true),
 }));
 
+// Keep the real LifecycleEvent/LifecycleStatus the orchestrator consumes, but spy
+// on recordLifecycle so a test can assert the metadata it emits (e.g. retryAfterMs).
+vi.mock('../src/services/leadLifecycle.service.js', async (orig) => {
+  const actual = await orig<Record<string, unknown>>();
+  return { ...actual, recordLifecycle: vi.fn().mockResolvedValue(true) };
+});
+
 const { placeCall } = await import('../src/services/callOrchestrator.service.js');
+const { recordLifecycle } = await import('../src/services/leadLifecycle.service.js');
 const { claimEligibleLead, markCalling, completeProcessing, requeueRateLimitedCall } = await import(
   '../src/repositories/leadProcessing.repository.js'
 );
@@ -182,6 +190,25 @@ describe('placeCall — reusable call-placement primitive', () => {
     // failure note is delivered (a transient retry is not a terminal business result).
     expect(markCallAttemptFailed).toHaveBeenCalledWith('call-1', 'rate_limited');
     expect(deliverCallNote).not.toHaveBeenCalled();
+  });
+
+  it('surfaces the provider Retry-After hint in the rate-limit lifecycle metadata', async () => {
+    const p = params({
+      retellResult: new RetellApiError('rate_limited', 'slow down', {
+        path: '/x',
+        status: 429,
+        retryAfterMs: 30_000,
+      }),
+    });
+
+    await placeCall(p);
+
+    expect(recordLifecycle).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reason: 'provider_rate_limited',
+        metadata: expect.objectContaining({ retryAfterMs: 30_000 }),
+      }),
+    );
   });
 
   it('falls back to FAILED when the rate-limit requeue CAS is lost (lead already moved on)', async () => {

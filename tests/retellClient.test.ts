@@ -243,6 +243,20 @@ describe('6. authentication and HTTP errors', () => {
       kind: 'rate_limited',
     });
   });
+
+  it('captures the Retry-After header (seconds) on a 429', async () => {
+    const { impl } = stubFetch(jsonResponse({}, { status: 429, headers: { 'retry-after': '30' } }));
+    const error = await rejection(client(impl).createPhoneCall({ toNumber: TO }));
+    expect(error.kind).toBe('rate_limited');
+    expect(error.retryAfterMs).toBe(30_000);
+  });
+
+  it('leaves retryAfterMs undefined on a 429 with no Retry-After header', async () => {
+    const { impl } = stubFetch(jsonResponse({}, { status: 429 }));
+    const error = await rejection(client(impl).createPhoneCall({ toNumber: TO }));
+    expect(error.kind).toBe('rate_limited');
+    expect(error.retryAfterMs).toBeUndefined();
+  });
 });
 
 describe('7. timeout and network failure (uncertain)', () => {
