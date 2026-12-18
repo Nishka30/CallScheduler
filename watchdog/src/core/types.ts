@@ -53,6 +53,48 @@ export interface OpsMetricsSignal {
   error?: string;
 }
 
+/** A time window the historical metrics are bucketed into. */
+export type HistoricalRangeKey = 'h24' | 'd7' | 'd30' | 'all';
+
+/** One time-window's historical counts (non-PII). `avgCallDurationSec` is null when no connected call fell in it. */
+export interface HistoricalRange {
+  leadsReceived: number;
+  callsAttempted: number;
+  callsConnected: number;
+  callsCompleted: number;
+  noAnswer: number;
+  busy: number;
+  failed: number;
+  bookingsConfirmed: number;
+  crmNotesDelivered: number;
+  statusReportsDelivered: number;
+  avgCallDurationSec: number | null;
+}
+
+/** Point-in-time counts/ages that accompany the historical ranges. */
+export interface HistoricalCurrent {
+  eligibleNow: number;
+  oldestEligibleAgeMs: number | null;
+  needsReviewNow: number;
+  oldestPendingReportAgeMs: number | null;
+  crmFailuresNow: number;
+}
+
+/**
+ * Read-only historical performance from CallScheduler's `/ops/historical-metrics`
+ * (fetched server-side with the shared secret). COUNTS, AGES and one average
+ * only — never any lead field. Display-only: surfaced on the dashboard, NOT fed
+ * into the evaluator or incident tracker.
+ */
+export interface HistoricalSignal {
+  ok: boolean;
+  error?: string;
+  generatedAt?: string;
+  ranges?: Record<HistoricalRangeKey, HistoricalRange>;
+  current?: HistoricalCurrent;
+  unavailable?: { metric: string; reason: string }[];
+}
+
 /** One poll's raw observations. Optional fields are absent when not configured. */
 export interface Signals {
   at: number;
@@ -61,6 +103,7 @@ export interface Signals {
   queue?: QueueSignal;
   heartbeat?: HeartbeatSignal;
   ops?: OpsMetricsSignal;
+  historical?: HistoricalSignal;
 }
 
 /** Instantaneous per-check verdict for one poll (pre-debounce). */

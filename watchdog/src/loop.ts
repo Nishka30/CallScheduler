@@ -5,14 +5,16 @@ import { probeHealth } from './probes/healthProbe.js';
 import { probeQueue } from './probes/queueProbe.js';
 import { probeWorkerHeartbeat } from './probes/workerHeartbeatProbe.js';
 import { probeOpsMetrics } from './probes/opsMetricsProbe.js';
+import { probeHistoricalMetrics } from './probes/historicalMetricsProbe.js';
 import { pingDeadMansSwitch } from './deadmanswitch.js';
-import { queueCheckEnabled, type Env } from './config/env.js';
+import { queueCheckEnabled, historicalMetricsUrl, type Env } from './config/env.js';
 import { systemClock, type Clock } from './lib/clock.js';
 import { logger as defaultLogger, type Logger } from './lib/logger.js';
 import type { FetchImpl } from './probes/http.js';
 import type { Mailer } from './alerts/mailer.js';
 import type {
   EvaluationReport,
+  HistoricalSignal,
   Incident,
   OpsMetricsSignal,
   OverallStatus,
@@ -49,6 +51,7 @@ export interface DashboardSnapshot {
   health: WatchdogHealth;
   report: EvaluationReport | null;
   ops: OpsMetricsSignal | null;
+  historical: HistoricalSignal | null;
 }
 
 const STATUS_FROM_SEVERITY: Record<Severity, OverallStatus> = {
@@ -79,6 +82,7 @@ export class Watchdog {
   private openIncidents: Incident[] = [];
   private lastReport: EvaluationReport | null = null;
   private lastOps: OpsMetricsSignal | null = null;
+  private lastHistorical: HistoricalSignal | null = null;
 
   constructor(deps: WatchdogDeps) {
     this.env = deps.env;
@@ -121,7 +125,8 @@ export class Watchdog {
     const deps = this.httpDeps();
     const opsUrl = this.env.CALLSCHEDULER_OPS_METRICS_URL;
     const opsKey = this.env.CALLSCHEDULER_OPS_METRICS_KEY;
-    const [callScheduler, inbound, queue, heartbeat, ops] = await Promise.all([
+    const histUrl = historicalMetricsUrl(this.env);
+    const [callScheduler, inbound, queue, heartbeat, ops, historical] = await Promise.all([
       probeHealth(this.env.CALLSCHEDULER_HEALTH_URL, deps, this.clock),
       this.env.INBOUND_HEALTH_URL
         ? probeHealth(this.env.INBOUND_HEALTH_URL, deps, this.clock)
@@ -133,6 +138,9 @@ export class Watchdog {
         ? probeWorkerHeartbeat(this.env.CALLSCHEDULER_WORKER_URL, deps, this.clock)
         : Promise.resolve(undefined),
       opsUrl && opsKey ? probeOpsMetrics(opsUrl, opsKey, deps, this.clock) : Promise.resolve(undefined),
+      histUrl && opsKey
+        ? probeHistoricalMetrics(histUrl, opsKey, deps, this.clock)
+        : Promise.resolve(undefined),
     ]);
 
     const signals: Signals = { at: this.clock(), callScheduler };
@@ -140,6 +148,7 @@ export class Watchdog {
     if (queue) signals.queue = queue;
     if (heartbeat) signals.heartbeat = heartbeat;
     if (ops) signals.ops = ops;
+    if (historical) signals.historical = historical;
     return signals;
   }
 
@@ -180,6 +189,7 @@ export class Watchdog {
     // is a plain in-memory assignment; reading it never touches the loop.
     this.lastReport = report;
     this.lastOps = signals.ops ?? null;
+    this.lastHistorical = signals.historical ?? null;
     return report;
   }
 
@@ -235,6 +245,7 @@ export class Watchdog {
       health: this.health(),
       report: this.lastReport,
       ops: this.lastOps,
+      historical: this.lastHistorical,
     };
   }
 }

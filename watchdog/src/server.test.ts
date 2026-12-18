@@ -18,6 +18,7 @@ function healthySnapshot(): DashboardSnapshot {
       openIncidents: [],
     },
     ops: null,
+    historical: null,
   };
 }
 

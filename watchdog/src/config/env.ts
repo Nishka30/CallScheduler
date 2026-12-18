@@ -121,6 +121,25 @@ export function opsMetricsEnabled(env: Env): boolean {
   );
 }
 
+/**
+ * The historical-metrics URL, derived from the canonical ops-metrics URL
+ * (`.../ops/queue-metrics` → `.../ops/historical-metrics`). It shares the same
+ * `OPS_METRICS_KEY`, so configuring the ops endpoint lights this up too — no new
+ * environment variable. Returns undefined when ops is unconfigured or the URL is
+ * not the canonical `/queue-metrics` path (so we never guess a wrong endpoint).
+ */
+export function historicalMetricsUrl(env: Env): string | undefined {
+  const base = env.CALLSCHEDULER_OPS_METRICS_URL;
+  if (!base || !env.CALLSCHEDULER_OPS_METRICS_KEY) return undefined;
+  if (!/\/queue-metrics\/?$/.test(base)) return undefined;
+  return base.replace(/\/queue-metrics\/?$/, '/historical-metrics');
+}
+
+/** True when the historical-metrics endpoint can be derived and reached. */
+export function historicalMetricsEnabled(env: Env): boolean {
+  return historicalMetricsUrl(env) !== undefined;
+}
+
 /** True when email alerting via SMTP is configured; otherwise alerts are logged. */
 export function smtpConfigured(env: Env): boolean {
   return (

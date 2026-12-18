@@ -1,6 +1,13 @@
 import { formatDuration } from '../lib/clock.js';
 import type { DashboardSnapshot } from '../loop.js';
-import type { CheckKey, CheckOutcome, OverallStatus, Severity } from '../core/types.js';
+import type {
+  CheckKey,
+  CheckOutcome,
+  HistoricalRange,
+  HistoricalSignal,
+  OverallStatus,
+  Severity,
+} from '../core/types.js';
 
 /**
  * Pure rendering of the Watchdog's in-memory monitoring snapshot into the
@@ -80,6 +87,14 @@ export interface StatusJson {
     metrics?: Record<string, number>;
     error?: string;
   };
+  historical: {
+    configured: boolean;
+    ok: boolean;
+    ranges?: HistoricalSignal['ranges'];
+    current?: HistoricalSignal['current'];
+    unavailable?: { metric: string; reason: string }[];
+    error?: string;
+  };
 }
 
 export function buildStatusJson(snapshot: DashboardSnapshot): StatusJson {
@@ -90,6 +105,19 @@ export function buildStatusJson(snapshot: DashboardSnapshot): StatusJson {
     ? snapshot.ops.ok
       ? { configured: true, ok: true, metrics: opsCounts(snapshot.ops) }
       : { configured: true, ok: false, error: snapshot.ops.error ?? 'unavailable' }
+    : { configured: false, ok: false };
+
+  const h = snapshot.historical;
+  const historical: StatusJson['historical'] = h
+    ? h.ok
+      ? {
+          configured: true,
+          ok: true,
+          ranges: h.ranges,
+          current: h.current,
+          unavailable: h.unavailable ?? [],
+        }
+      : { configured: true, ok: false, error: h.error ?? 'unavailable' }
     : { configured: false, ok: false };
 
   return {
@@ -116,6 +144,7 @@ export function buildStatusJson(snapshot: DashboardSnapshot): StatusJson {
       reason: i.reason,
     })),
     ops,
+    historical,
   };
 }
 
@@ -404,6 +433,108 @@ function dashboardGuide(): string {
   </details>`;
 }
 
+// ---------------------------------------------------------------------------
+// Historical performance (display-only; counts/ages/avg from the 60s snapshot).
+// A pure-CSS radio tab switches ranges with no JS and no per-refresh request.
+// ---------------------------------------------------------------------------
+
+const HISTORICAL_RANGE_LABELS: { key: 'h24' | 'd7' | 'd30' | 'all'; label: string }[] = [
+  { key: 'h24', label: '24 hours' },
+  { key: 'd7', label: '7 days' },
+  { key: 'd30', label: '30 days' },
+  { key: 'all', label: 'All time' },
+];
+
+function metricCards(cells: [string, string | number][]): string {
+  return `<div class="metrics">${cells
+    .map(
+      ([label, value]) =>
+        `<div class="metric"><div class="metric-value">${escapeHtml(
+          String(value),
+        )}</div><div class="metric-label">${escapeHtml(String(label))}</div></div>`,
+    )
+    .join('')}</div>`;
+}
+
+function formatHistDuration(sec: number | null): string {
+  return sec === null ? 'n/a' : formatDuration(Math.round(sec) * 1000);
+}
+
+function historicalRangePanel(range: HistoricalRange, key: string): string {
+  const total =
+    range.leadsReceived +
+    range.callsAttempted +
+    range.bookingsConfirmed +
+    range.crmNotesDelivered +
+    range.statusReportsDelivered;
+  const emptyNote =
+    total === 0 ? `<p class="empty-window">No recorded activity in this window.</p>` : '';
+  const cards = metricCards([
+    ['Leads received', range.leadsReceived],
+    ['Calls attempted', range.callsAttempted],
+    ['Connected', range.callsConnected],
+    ['Completed', range.callsCompleted],
+    ['No answer', range.noAnswer],
+    ['Busy', range.busy],
+    ['Failed', range.failed],
+    ['Confirmed bookings', range.bookingsConfirmed],
+    ['CRM notes delivered', range.crmNotesDelivered],
+    ['Status reports delivered', range.statusReportsDelivered],
+    ['Avg call duration', formatHistDuration(range.avgCallDurationSec)],
+  ]);
+  return `<div class="hr-panel hp-${escapeHtml(key)}">${emptyNote}${cards}</div>`;
+}
+
+function historicalSection(snapshot: DashboardSnapshot): string {
+  const h = snapshot.historical;
+  if (!h) {
+    return `<p class="muted">Historical metrics are not configured.</p>`;
+  }
+  if (!h.ok || !h.ranges || !h.current) {
+    return `<p class="muted">Historical metrics unavailable${
+      h.error ? `: ${escapeHtml(h.error)}` : ''
+    }. (Shown as unavailable, never as zero.)</p>`;
+  }
+  const ranges = h.ranges;
+  const radios = HISTORICAL_RANGE_LABELS.map(
+    (r) => `<input class="hr" type="radio" name="hr" id="hr-${r.key}"${r.key === 'd7' ? ' checked' : ''}>`,
+  ).join('');
+  const tabs = HISTORICAL_RANGE_LABELS.map(
+    (r) => `<label for="hr-${r.key}">${escapeHtml(r.label)}</label>`,
+  ).join('');
+  const panels = HISTORICAL_RANGE_LABELS.map((r) => historicalRangePanel(ranges[r.key], r.key)).join('');
+
+  const c = h.current;
+  const currentCards = metricCards([
+    ['Eligible now', c.eligibleNow],
+    ['Oldest eligible', c.oldestEligibleAgeMs === null ? 'none' : formatDuration(c.oldestEligibleAgeMs)],
+    ['Needs review now', c.needsReviewNow],
+    [
+      'Oldest pending report',
+      c.oldestPendingReportAgeMs === null ? 'none' : formatDuration(c.oldestPendingReportAgeMs),
+    ],
+    ['CRM failures now', c.crmFailuresNow],
+  ]);
+
+  const unavailable =
+    h.unavailable && h.unavailable.length > 0
+      ? `<details class="guide"><summary>Metrics not shown over time (and why)</summary><div class="guide-grid">${h.unavailable
+          .map(
+            (u) =>
+              `<div class="guide-card"><h3>${escapeHtml(u.metric)}</h3><p>${escapeHtml(u.reason)}</p></div>`,
+          )
+          .join('')}</div></details>`
+      : '';
+
+  return `${radios}
+    <div class="hr-tabs">${tabs}</div>
+    <div class="hr-panels">${panels}</div>
+    <p class="muted">What actually happened in the selected window (counts of unique leads and call attempts — retries are never double-counted). The page resets to 7 days on each refresh.</p>
+    <h2>Current state (point-in-time)</h2>
+    ${currentCards}
+    ${unavailable}`;
+}
+
 export function renderDashboardHtml(snapshot: DashboardSnapshot): string {
   const overall = overallOf(snapshot);
   const mon = monitoringState(snapshot);
@@ -475,6 +606,20 @@ export function renderDashboardHtml(snapshot: DashboardSnapshot): string {
   .guide-card h3 { font-size: .82rem; margin: 0 0 .35rem; color: #e6e6e6; }
   .guide-card p { margin: .2rem 0; font-size: .78rem; color: #9aa4b2; line-height: 1.4; }
   .guide-card .do strong { color: #cbd5e1; font-weight: 600; }
+  .section-title { font-size: 1.05rem; text-transform: none; letter-spacing: 0; color: #e6e6e6; border-bottom: 2px solid #2a3a2f; padding-bottom: .4rem; margin: 2.25rem 0 .3rem; }
+  .hr { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  .hr-tabs { display: flex; flex-wrap: wrap; gap: .4rem; margin: .4rem 0 .8rem; }
+  .hr-tabs label { cursor: pointer; padding: .35rem .8rem; border-radius: .4rem; background: #141b24; border: 1px solid #222b36; color: #9aa4b2; font-size: .8rem; font-weight: 600; }
+  #hr-h24:checked ~ .hr-tabs label[for="hr-h24"],
+  #hr-d7:checked ~ .hr-tabs label[for="hr-d7"],
+  #hr-d30:checked ~ .hr-tabs label[for="hr-d30"],
+  #hr-all:checked ~ .hr-tabs label[for="hr-all"] { background: #10391f; color: #4ade80; border-color: #1c5b34; }
+  .hr-panel { display: none; }
+  #hr-h24:checked ~ .hr-panels .hp-h24,
+  #hr-d7:checked ~ .hr-panels .hp-d7,
+  #hr-d30:checked ~ .hr-panels .hp-d30,
+  #hr-all:checked ~ .hr-panels .hp-all { display: block; }
+  .empty-window { color: #fbbf24; font-size: .85rem; margin: .2rem 0 .6rem; }
   footer { margin-top: 2rem; color: #9aa4b2; font-size: .75rem; }
 </style>
 </head>
@@ -487,6 +632,9 @@ export function renderDashboardHtml(snapshot: DashboardSnapshot): string {
   <div class="status-hero ${statusClass(overall)}">${escapeHtml(overall)}</div>
   ${monBanner}
   ${healthyEmpty}
+
+  <h2 class="section-title">Current operational status</h2>
+  <p class="section-hint">Live state right now — service health, the queue, and anything that needs attention.</p>
 
   <h2>Monitoring cycle (is the watchdog itself working?)</h2>
   <p class="section-hint">Is the monitor itself running? These rows track the watchdog's own 60-second cycle, separately from the health of the systems it watches.</p>
@@ -520,6 +668,10 @@ export function renderDashboardHtml(snapshot: DashboardSnapshot): string {
   <h2>Understanding queue metrics</h2>
   <p class="section-hint">What each number above means, why it matters, and what an unusually high or persistent value can indicate.</p>
   ${queueMetricsGuide()}
+
+  <h2 class="section-title">Historical performance</h2>
+  <p class="section-hint">How the system has performed over a chosen time window. Separate from the live status above; refreshed once a minute, never queried on a page refresh.</p>
+  ${historicalSection(snapshot)}
 
   ${dashboardGuide()}
 

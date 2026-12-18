@@ -36,6 +36,7 @@ function snapshot(opts: {
   checks?: CheckOutcome[];
   incidents?: Incident[];
   ops?: DashboardSnapshot['ops'];
+  historical?: DashboardSnapshot['historical'];
   generatedAt?: number;
   noReport?: boolean;
 }): DashboardSnapshot {
@@ -54,6 +55,38 @@ function snapshot(opts: {
       ? null
       : { at: lastLoopAt ?? NOW, status, checks: opts.checks ?? [], openIncidents: opts.incidents ?? [] },
     ops: opts.ops ?? null,
+    historical: opts.historical ?? null,
+  };
+}
+
+const EMPTY_HR = {
+  leadsReceived: 0,
+  callsAttempted: 0,
+  callsConnected: 0,
+  callsCompleted: 0,
+  noAnswer: 0,
+  busy: 0,
+  failed: 0,
+  bookingsConfirmed: 0,
+  crmNotesDelivered: 0,
+  statusReportsDelivered: 0,
+  avgCallDurationSec: null,
+};
+
+function historical(overrides: Partial<Record<'h24' | 'd7' | 'd30' | 'all', Partial<typeof EMPTY_HR>>> = {}) {
+  const mk = (k: 'h24' | 'd7' | 'd30' | 'all') => ({ ...EMPTY_HR, ...(overrides[k] ?? {}) });
+  return {
+    ok: true as const,
+    generatedAt: '2026-12-18T12:00:00.000Z',
+    ranges: { h24: mk('h24'), d7: mk('d7'), d30: mk('d30'), all: mk('all') },
+    current: {
+      eligibleNow: 101,
+      oldestEligibleAgeMs: 90_000,
+      needsReviewNow: 246,
+      oldestPendingReportAgeMs: null,
+      crmFailuresNow: 0,
+    },
+    unavailable: [{ metric: 'Booking attempts', reason: 'only confirmed bookings are recorded' }],
   };
 }
 
@@ -224,6 +257,67 @@ describe('renderDashboardHtml', () => {
   it('shows the Guided Boost queue as not configured when the probe is off', () => {
     const html = renderDashboardHtml(snapshot({ checks: [check('callscheduler_health', 'ok', 'reachable')] }));
     expect(html).toContain('Guided Boost queue read is not configured');
+  });
+
+  it('separates current status from historical performance with two section titles', () => {
+    const html = renderDashboardHtml(snapshot({ historical: historical() }));
+    expect(html).toContain('Current operational status');
+    expect(html).toContain('Historical performance');
+  });
+
+  it('renders the historical range tabs with 7 days selected by default', () => {
+    const html = renderDashboardHtml(snapshot({ historical: historical() }));
+    expect(html).toContain('id="hr-h24"');
+    expect(html).toContain('id="hr-d7" checked');
+    expect(html).toContain('id="hr-d30"');
+    expect(html).toContain('id="hr-all"');
+    expect(html).toContain('All time');
+  });
+
+  it('shows historical counts for a populated window and current-state cards', () => {
+    const html = renderDashboardHtml(
+      snapshot({
+        historical: historical({ d30: { leadsReceived: 138, callsAttempted: 138, callsCompleted: 96, bookingsConfirmed: 5 } }),
+      }),
+    );
+    expect(html).toContain('>138</div>');
+    expect(html).toContain('Leads received');
+    expect(html).toContain('Confirmed bookings');
+    expect(html).toContain('Eligible now');
+    expect(html).toContain('>101</div>'); // current eligibleNow
+  });
+
+  it('marks an empty window as "no recorded activity", not a broken zero', () => {
+    const html = renderDashboardHtml(snapshot({ historical: historical() }));
+    expect(html).toContain('No recorded activity in this window');
+  });
+
+  it('lists historical metrics that are deliberately not shown, with reasons', () => {
+    const html = renderDashboardHtml(snapshot({ historical: historical() }));
+    expect(html).toContain('Metrics not shown over time');
+    expect(html).toContain('Booking attempts');
+  });
+
+  it('shows historical as unavailable (never zeros) when the fetch failed', () => {
+    const html = renderDashboardHtml(
+      snapshot({ historical: { ok: false, error: 'HTTP 503' } }),
+    );
+    expect(html).toContain('Historical metrics unavailable');
+    expect(html).toContain('HTTP 503');
+    expect(html).not.toContain('Leads received');
+  });
+
+  it('shows historical as not configured when absent', () => {
+    const html = renderDashboardHtml(snapshot({ historical: null }));
+    expect(html).toContain('Historical metrics are not configured');
+  });
+
+  it('exposes historical on the JSON twin', () => {
+    const json = buildStatusJson(snapshot({ historical: historical({ all: { leadsReceived: 673 } }) }));
+    expect(json.historical.configured).toBe(true);
+    expect(json.historical.ok).toBe(true);
+    expect(json.historical.ranges?.all.leadsReceived).toBe(673);
+    expect(buildStatusJson(snapshot({})).historical).toEqual({ configured: false, ok: false });
   });
 
   it('never contains a configured secret (secrets are never passed to render)', () => {
