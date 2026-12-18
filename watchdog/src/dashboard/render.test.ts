@@ -119,7 +119,7 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('HEALTHY');
     expect(html).toContain('All monitored systems are healthy');
     expect(html).toContain(`content="${String(DASHBOARD_REFRESH_SECONDS)}"`);
-    expect(html).not.toContain('STALE');
+    expect(html).not.toContain('Monitoring data is STALE');
   });
 
   it('renders a WARNING state', () => {
@@ -149,7 +149,7 @@ describe('renderDashboardHtml', () => {
 
   it('shows a STALE banner when monitoring data is old', () => {
     const html = renderDashboardHtml(snapshot({ lastLoopAt: NOW - 5 * INTERVAL, generatedAt: NOW }));
-    expect(html).toContain('STALE');
+    expect(html).toContain('Monitoring data is STALE');
   });
 
   it('escapes interpolated values (no HTML injection)', () => {
@@ -164,6 +164,66 @@ describe('renderDashboardHtml', () => {
     const html = renderDashboardHtml(snapshot({ ops: { ok: true, eligibleBacklog: 9, stuckCalling: 2, reportsFailed: 0 } }));
     expect(html).toContain('Eligible backlog');
     expect(html).toContain('display-only');
+  });
+
+  it('includes the plain-language queue-metrics guide for all six metrics', () => {
+    const html = renderDashboardHtml(snapshot({ ops: { ok: true, eligibleBacklog: 0 } }));
+    expect(html).toContain('Understanding queue metrics');
+    expect(html).toContain('Why it matters:');
+    expect(html).toContain('If high or persistent:');
+    for (const label of ['Eligible backlog', 'In flight', 'Stuck calling', 'Reports pending', 'Reports failed', 'Terminals unreported']) {
+      expect(html).toContain(label);
+    }
+    // In-flight must never be described as stuck.
+    expect(html).toContain('not stuck');
+  });
+
+  it('includes the per-section dashboard guide with the worker-disabled and dead-man notes', () => {
+    const html = renderDashboardHtml(snapshot({ status: 'HEALTHY', checks: [check('callscheduler_health', 'ok', 'reachable')] }));
+    expect(html).toContain('Understanding this dashboard');
+    expect(html).toContain('intentionally disabled is a healthy');
+    expect(html).toContain('Dead-man');
+    expect(html).toContain('What to do:');
+  });
+
+  it('shows live Guided Boost queue cards from the gb_queue signal', () => {
+    const html = renderDashboardHtml(
+      snapshot({
+        checks: [check('gb_queue', 'ok', 'Guided Boost queue is draining normally', { depth: 3, oldest_offer_age: '5m 00s', oldest_offer_age_ms: 300_000, past_deadline: 0 })],
+      }),
+    );
+    expect(html).toContain('Queue depth');
+    expect(html).toContain('Oldest offer age');
+    expect(html).toContain('Past deadline');
+    expect(html).toContain('>3</div>');
+    expect(html).toContain('5m 00s');
+  });
+
+  it('renders a genuine empty queue as 0, not "Not available"', () => {
+    const html = renderDashboardHtml(
+      snapshot({
+        checks: [check('gb_queue', 'ok', 'Guided Boost queue is draining normally', { depth: 0, oldest_offer_age: '0s', past_deadline: 0 })],
+      }),
+    );
+    expect(html).toContain('>0</div>');
+    expect(html).not.toContain('Not available');
+  });
+
+  it('shows a Guided Boost read failure as unavailable, never as a zero', () => {
+    const html = renderDashboardHtml(
+      snapshot({
+        status: 'WARNING',
+        checks: [check('gb_queue', 'warn', 'Guided Boost queue read failed: HTTP 401', { read_ok: false, error: 'HTTP 401' })],
+      }),
+    );
+    expect(html).toContain('Guided Boost queue read unavailable');
+    expect(html).toContain('HTTP 401');
+    expect(html).not.toContain('Queue depth');
+  });
+
+  it('shows the Guided Boost queue as not configured when the probe is off', () => {
+    const html = renderDashboardHtml(snapshot({ checks: [check('callscheduler_health', 'ok', 'reachable')] }));
+    expect(html).toContain('Guided Boost queue read is not configured');
   });
 
   it('never contains a configured secret (secrets are never passed to render)', () => {

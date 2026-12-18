@@ -232,6 +232,178 @@ function incidentsSection(snapshot: DashboardSnapshot): string {
   return `<ul class="incidents">${items}</ul>`;
 }
 
+// ---------------------------------------------------------------------------
+// Guided Boost queue (live, non-PII) — reads the already-gathered gb_queue check
+// evidence; no new network call or DB query on a dashboard refresh.
+// ---------------------------------------------------------------------------
+
+function gbQueueSection(snapshot: DashboardSnapshot): string {
+  const check = checkByKey(snapshot, 'gb_queue');
+  if (!check) {
+    return `<p class="muted">Guided Boost queue read is not configured.</p>`;
+  }
+  // A failed read must never be shown as a genuine zero.
+  if (check.evidence.read_ok === false) {
+    const detail = check.evidence.error ? `: ${escapeHtml(String(check.evidence.error))}` : '';
+    return `<p class="muted">Guided Boost queue read unavailable this cycle${detail}. Live numbers are not available.</p>`;
+  }
+  const ev = check.evidence;
+  const depth = typeof ev.depth === 'number' ? String(ev.depth) : 'Not available';
+  const oldest =
+    typeof ev.oldest_offer_age === 'string'
+      ? ev.oldest_offer_age
+      : typeof ev.oldest_offer_age_ms === 'number'
+        ? formatDuration(ev.oldest_offer_age_ms)
+        : 'Not available';
+  const past = typeof ev.past_deadline === 'number' ? String(ev.past_deadline) : 'Not available';
+  const cells = [
+    ['Queue depth', depth],
+    ['Oldest offer age', oldest],
+    ['Past deadline', past],
+  ]
+    .map(
+      ([label, value]) =>
+        `<div class="metric"><div class="metric-value">${escapeHtml(
+          String(value),
+        )}</div><div class="metric-label">${escapeHtml(String(label))}</div></div>`,
+    )
+    .join('');
+  return `<div class="metrics">${cells}</div>
+    <p class="muted">Live read of the Guided Boost caller queue — counts and ages only, never lead data. This signal feeds the overall status.</p>`;
+}
+
+// ---------------------------------------------------------------------------
+// Operator guidance (static, plain-language; no data, no I/O)
+// ---------------------------------------------------------------------------
+
+interface MetricExplainer {
+  label: string;
+  meaning: string;
+  matters: string;
+  high: string;
+}
+
+/**
+ * Plain-language guide to the six CallScheduler queue metrics. Wording verified
+ * against `buildQueueHealthSnapshot` in CallScheduler's
+ * `queueObservability.service.ts` (ELIGIBLE backlog, CALLING in-flight, stuck
+ * CALLING, status-report pending/failed, and terminal rows with no report
+ * enqueued).
+ */
+const QUEUE_METRIC_GUIDE: MetricExplainer[] = [
+  {
+    label: 'Eligible backlog',
+    meaning: 'Leads accepted and eligible for calling that are still waiting to be picked up by the calling worker.',
+    matters: 'Shows how much accepted work is queued but not yet started.',
+    high: 'A high or growing number means the worker is not keeping up — or the worker is intentionally disabled, in which case a backlog is expected and harmless.',
+  },
+  {
+    label: 'In flight',
+    meaning: 'Calls that are currently being processed by the calling workflow right now.',
+    matters: 'Shows live calling activity. These are actively being processed, not stuck.',
+    high: 'A high number simply means many calls are being handled at once. It is not a problem on its own.',
+  },
+  {
+    label: 'Stuck calling',
+    meaning: 'Calls that have stayed in the calling state longer than expected without a final outcome being received.',
+    matters: 'These may have lost their result and need reconciliation or investigation.',
+    high: 'Any persistent value is worth investigating — a call outcome may have been missed. The monitor treats stuck calls as critical.',
+  },
+  {
+    label: 'Reports pending',
+    meaning: 'Completed call outcomes waiting to be delivered to the CRM (Guided Boost).',
+    matters: 'Shows the CRM delivery backlog.',
+    high: 'A high or persistent value means CRM delivery is lagging or paused.',
+  },
+  {
+    label: 'Reports failed',
+    meaning: 'Call reports whose delivery to the CRM has failed and are awaiting retry.',
+    matters: 'Shows CRM deliveries that did not go through.',
+    high: 'A rising value points to a CRM or API problem (errors or authentication) that needs investigation.',
+  },
+  {
+    label: 'Terminals unreported',
+    meaning: 'Calls that reached a final outcome — completed, failed or not answered — but whose final status has not yet been enqueued for the CRM.',
+    matters: 'Shows the backfill backlog for final-status reporting.',
+    high: 'A high or persistent value suggests the status-report backfill is behind or disabled.',
+  },
+];
+
+function queueMetricsGuide(): string {
+  const items = QUEUE_METRIC_GUIDE.map(
+    (m) => `<div class="legend-item">
+      <h3>${escapeHtml(m.label)}</h3>
+      <p>${escapeHtml(m.meaning)}</p>
+      <p class="why"><strong>Why it matters:</strong> ${escapeHtml(m.matters)}</p>
+      <p class="high"><strong>If high or persistent:</strong> ${escapeHtml(m.high)}</p>
+    </div>`,
+  ).join('');
+  return `<div class="legend">${items}</div>`;
+}
+
+interface SectionExplainer {
+  title: string;
+  what: string;
+  action: string;
+}
+
+const DASHBOARD_GUIDE: SectionExplainer[] = [
+  {
+    title: 'Overall health status',
+    what: 'The single HEALTHY / WARNING / CRITICAL badge at the top rolls up every check and open incident below it.',
+    action: 'CRITICAL: act now — a monitored system is down or a call is stuck. WARNING: investigate soon. HEALTHY: nothing to do.',
+  },
+  {
+    title: 'Monitoring cycle',
+    what: 'Whether the watchdog itself ran recently (every 60 seconds) and its last cycle succeeded — separate from whether the monitored services are healthy.',
+    action: 'If it shows STALE or NO, trust the numbers below less and check the Watchdog service itself; the monitor may not be running.',
+  },
+  {
+    title: 'CallScheduler API',
+    what: 'Health and readiness of the outbound calling service.',
+    action: 'WARNING or CRITICAL means the API is unreachable or returning errors — check the CallScheduler service and its database.',
+  },
+  {
+    title: 'Inbound service',
+    what: 'Health of the inbound AI calling service (shown when configured).',
+    action: 'WARNING or CRITICAL means the inbound service is unreachable or erroring.',
+  },
+  {
+    title: 'Outbound worker heartbeat',
+    what: 'Whether the calling worker’s poll loop is running and fresh.',
+    action: 'A worker shown OK while intentionally disabled is a healthy, expected state — not a fault. CRITICAL means the worker is enabled but its loop is not running.',
+  },
+  {
+    title: 'Guided Boost queue',
+    what: 'A read-only view of the Guided Boost caller queue: how many offers are waiting, the age of the oldest, and how many are past their call-by deadline.',
+    action: 'WARNING or CRITICAL means the queue is not draining (too deep, too old, or past deadline) — dials may not be keeping up. A failed read also shows a warning.',
+  },
+  {
+    title: 'Open incidents',
+    what: 'Active problems the monitor is tracking, de-duplicated, with severity and when each one opened.',
+    action: 'Empty is good. Each entry names what is wrong; address CRITICAL items first.',
+  },
+  {
+    title: 'Dead-man’s switch',
+    what: 'An external uptime monitor that the watchdog pings only after a fully completed cycle. It is a backstop that watches the watchdog, not a panel on this page.',
+    action: 'If the watchdog stops or crashes, the pings stop and the external monitor raises the alarm. Nothing to do here while cycles keep completing.',
+  },
+];
+
+function dashboardGuide(): string {
+  const cards = DASHBOARD_GUIDE.map(
+    (s) => `<div class="guide-card">
+      <h3>${escapeHtml(s.title)}</h3>
+      <p>${escapeHtml(s.what)}</p>
+      <p class="do"><strong>What to do:</strong> ${escapeHtml(s.action)}</p>
+    </div>`,
+  ).join('');
+  return `<details class="guide">
+    <summary>Understanding this dashboard — what each section means</summary>
+    <div class="guide-grid">${cards}</div>
+  </details>`;
+}
+
 export function renderDashboardHtml(snapshot: DashboardSnapshot): string {
   const overall = overallOf(snapshot);
   const mon = monitoringState(snapshot);
@@ -289,6 +461,20 @@ export function renderDashboardHtml(snapshot: DashboardSnapshot): string {
   .metric-label { color: #9aa4b2; font-size: .75rem; margin-top: .25rem; }
   ul.incidents { list-style: none; padding: 0; }
   ul.incidents li { background: #1a222c; border-radius: .5rem; padding: .75rem; margin-bottom: .5rem; }
+  .section-hint { color: #7c8695; font-size: .8rem; margin: .15rem 0 .7rem; max-width: 60rem; line-height: 1.4; }
+  .legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .6rem; }
+  .legend-item { background: #141b24; border: 1px solid #222b36; border-radius: .5rem; padding: .7rem .8rem; }
+  .legend-item h3 { font-size: .85rem; margin: 0 0 .35rem; color: #e6e6e6; }
+  .legend-item p { margin: .2rem 0; font-size: .8rem; color: #9aa4b2; line-height: 1.4; }
+  .legend-item .why strong, .legend-item .high strong { color: #cbd5e1; font-weight: 600; }
+  details.guide { margin-top: 1.75rem; background: #141b24; border: 1px solid #222b36; border-radius: .5rem; padding: 0 .9rem; }
+  details.guide summary { cursor: pointer; font-size: .9rem; font-weight: 600; color: #cbd5e1; padding: .7rem 0; list-style-position: inside; }
+  details.guide[open] summary { border-bottom: 1px solid #222b36; margin-bottom: .7rem; }
+  .guide-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: .6rem; margin-bottom: 1rem; }
+  .guide-card { background: #0f1620; border: 1px solid #1d2630; border-radius: .5rem; padding: .7rem .8rem; }
+  .guide-card h3 { font-size: .82rem; margin: 0 0 .35rem; color: #e6e6e6; }
+  .guide-card p { margin: .2rem 0; font-size: .78rem; color: #9aa4b2; line-height: 1.4; }
+  .guide-card .do strong { color: #cbd5e1; font-weight: 600; }
   footer { margin-top: 2rem; color: #9aa4b2; font-size: .75rem; }
 </style>
 </head>
@@ -303,13 +489,15 @@ export function renderDashboardHtml(snapshot: DashboardSnapshot): string {
   ${healthyEmpty}
 
   <h2>Monitoring cycle (is the watchdog itself working?)</h2>
+  <p class="section-hint">Is the monitor itself running? These rows track the watchdog's own 60-second cycle, separately from the health of the systems it watches.</p>
   <table>
     ${row('Last completed cycle', mon.stale ? 'warn' : 'ok', mon.stale ? 'STALE' : 'FRESH', lastCycle)}
     ${row('Last cycle succeeded', mon.lastCycleOk ? 'ok' : 'crit', mon.lastCycleOk ? 'YES' : 'NO', `check interval ${formatDuration(mon.checkIntervalMs)}`)}
-    ${row('Watchdog /health', snapshot.health.lastLoopOk && snapshot.health.lastLoopAt !== null ? 'ok' : 'crit', snapshot.health.lastLoopOk && snapshot.health.lastLoopAt !== null ? '200' : '503', 'machine-readable; drives the external uptime check')}
+    ${row('Watchdog /health', snapshot.health.lastLoopOk && snapshot.health.lastLoopAt !== null ? 'ok' : 'crit', snapshot.health.lastLoopOk && snapshot.health.lastLoopAt !== null ? '200' : '503', 'machine-readable; drives the external dead-man\'s switch / uptime check')}
   </table>
 
   <h2>Monitored services</h2>
+  <p class="section-hint">Live status of each system the watchdog checks. A worker shown OK while calling is intentionally disabled is a healthy, expected state.</p>
   <table>
     ${serviceRow('CallScheduler API', checkByKey(snapshot, 'callscheduler_health'))}
     ${serviceRow('Inbound service', checkByKey(snapshot, 'inbound_health'))}
@@ -317,11 +505,23 @@ export function renderDashboardHtml(snapshot: DashboardSnapshot): string {
     ${serviceRow('Guided Boost queue', checkByKey(snapshot, 'gb_queue'))}
   </table>
 
+  <h2>Guided Boost queue (live)</h2>
+  <p class="section-hint">How many offers are waiting in the Guided Boost caller queue and how old the oldest is. An unavailable read is shown as such, never as a zero.</p>
+  ${gbQueueSection(snapshot)}
+
   <h2>Open incidents</h2>
+  <p class="section-hint">Active problems the monitor is tracking, de-duplicated by cause. Empty is good.</p>
   ${incidentsSection(snapshot)}
 
   <h2>CallScheduler queue metrics</h2>
+  <p class="section-hint">Internal counts from CallScheduler's own queue (display-only; not part of the overall status or alerts).</p>
   ${opsSection(snapshot)}
+
+  <h2>Understanding queue metrics</h2>
+  <p class="section-hint">What each number above means, why it matters, and what an unusually high or persistent value can indicate.</p>
+  ${queueMetricsGuide()}
+
+  ${dashboardGuide()}
 
   <footer>Calling Operations Watchdog — this page shows counts and statuses only; it never displays customer data, and it never changes anything it observes.</footer>
 </body>
