@@ -4,6 +4,7 @@ import { AlertDispatcher } from './alerts/dispatcher.js';
 import { probeHealth } from './probes/healthProbe.js';
 import { probeQueue } from './probes/queueProbe.js';
 import { probeWorkerHeartbeat } from './probes/workerHeartbeatProbe.js';
+import { probeOpsMetrics } from './probes/opsMetricsProbe.js';
 import { pingDeadMansSwitch } from './deadmanswitch.js';
 import { queueCheckEnabled, type Env } from './config/env.js';
 import { systemClock, type Clock } from './lib/clock.js';
@@ -13,6 +14,7 @@ import type { Mailer } from './alerts/mailer.js';
 import type {
   EvaluationReport,
   Incident,
+  OpsMetricsSignal,
   OverallStatus,
   Severity,
   Signals,
@@ -34,6 +36,19 @@ export interface WatchdogHealth {
   lastLoopOk: boolean;
   openIncidents: number;
   checkIntervalMs: number;
+}
+
+/**
+ * The most recent complete monitoring state, served to the operations dashboard
+ * and /api/status. `report` is null until the first cycle has completed, so the
+ * dashboard can show a clear "waiting for first cycle" state. `generatedAt` is
+ * when the snapshot was taken (used to detect a stale monitoring loop).
+ */
+export interface DashboardSnapshot {
+  generatedAt: number;
+  health: WatchdogHealth;
+  report: EvaluationReport | null;
+  ops: OpsMetricsSignal | null;
 }
 
 const STATUS_FROM_SEVERITY: Record<Severity, OverallStatus> = {
@@ -62,6 +77,8 @@ export class Watchdog {
   private lastStatus: OverallStatus = 'HEALTHY';
   private lastDeepAt = 0;
   private openIncidents: Incident[] = [];
+  private lastReport: EvaluationReport | null = null;
+  private lastOps: OpsMetricsSignal | null = null;
 
   constructor(deps: WatchdogDeps) {
     this.env = deps.env;
@@ -102,7 +119,9 @@ export class Watchdog {
   /** Observes every configured target once, in parallel. */
   async gather(): Promise<Signals> {
     const deps = this.httpDeps();
-    const [callScheduler, inbound, queue, heartbeat] = await Promise.all([
+    const opsUrl = this.env.CALLSCHEDULER_OPS_METRICS_URL;
+    const opsKey = this.env.CALLSCHEDULER_OPS_METRICS_KEY;
+    const [callScheduler, inbound, queue, heartbeat, ops] = await Promise.all([
       probeHealth(this.env.CALLSCHEDULER_HEALTH_URL, deps, this.clock),
       this.env.INBOUND_HEALTH_URL
         ? probeHealth(this.env.INBOUND_HEALTH_URL, deps, this.clock)
@@ -113,12 +132,14 @@ export class Watchdog {
       this.env.CALLSCHEDULER_WORKER_URL
         ? probeWorkerHeartbeat(this.env.CALLSCHEDULER_WORKER_URL, deps, this.clock)
         : Promise.resolve(undefined),
+      opsUrl && opsKey ? probeOpsMetrics(opsUrl, opsKey, deps, this.clock) : Promise.resolve(undefined),
     ]);
 
     const signals: Signals = { at: this.clock(), callScheduler };
     if (inbound) signals.inbound = inbound;
     if (queue) signals.queue = queue;
     if (heartbeat) signals.heartbeat = heartbeat;
+    if (ops) signals.ops = ops;
     return signals;
   }
 
@@ -153,7 +174,13 @@ export class Watchdog {
       { status, checks: checks.map((c) => `${c.key}:${c.severity}`), openIncidents: open.length },
       'watchdog cycle complete',
     );
-    return { at: now, status, checks, openIncidents: open };
+
+    const report: EvaluationReport = { at: now, status, checks, openIncidents: open };
+    // Retain the most recent complete report + ops counts for the dashboard. This
+    // is a plain in-memory assignment; reading it never touches the loop.
+    this.lastReport = report;
+    this.lastOps = signals.ops ?? null;
+    return report;
   }
 
   /** One scheduled tick: run the cycle, then ping the dead-man's switch iff it completed. */
@@ -194,6 +221,20 @@ export class Watchdog {
       lastLoopOk: this.lastLoopOk,
       openIncidents: this.openIncidents.length,
       checkIntervalMs: this.env.CHECK_INTERVAL_MS,
+    };
+  }
+
+  /**
+   * The most recent complete monitoring state, for the dashboard and /api/status.
+   * Synchronous and side-effect-free: it returns in-memory references only and
+   * never blocks or perturbs the monitoring loop.
+   */
+  snapshot(): DashboardSnapshot {
+    return {
+      generatedAt: this.clock(),
+      health: this.health(),
+      report: this.lastReport,
+      ops: this.lastOps,
     };
   }
 }

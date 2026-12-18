@@ -1,4 +1,11 @@
-import { loadEnv, queueCheckEnabled, smtpConfigured, type Env } from './config/env.js';
+import {
+  loadEnv,
+  queueCheckEnabled,
+  smtpConfigured,
+  dashboardEnabled,
+  opsMetricsEnabled,
+  type Env,
+} from './config/env.js';
 import { Watchdog } from './loop.js';
 import { startHealthServer } from './server.js';
 import { LogMailer, SmtpMailer, type Mailer, type SmtpConfig } from './alerts/mailer.js';
@@ -25,7 +32,7 @@ function main(): void {
   const env = loadEnv();
   const mailer = buildMailer(env);
   const watchdog = new Watchdog({ env, mailer });
-  const server = startHealthServer(watchdog, env.WATCHDOG_PORT, logger);
+  const server = startHealthServer(watchdog, env, logger);
   watchdog.start();
 
   logger.info(
@@ -34,6 +41,8 @@ function main(): void {
       queueCheck: queueCheckEnabled(env),
       inboundCheck: Boolean(env.INBOUND_HEALTH_URL),
       heartbeatCheck: Boolean(env.CALLSCHEDULER_WORKER_URL),
+      opsMetricsCheck: opsMetricsEnabled(env),
+      dashboard: dashboardEnabled(env),
       email: smtpConfigured(env),
       deadMansSwitch: Boolean(env.DEAD_MANS_SWITCH_URL),
     },

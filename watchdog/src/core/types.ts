@@ -36,6 +36,23 @@ export interface HeartbeatSignal {
   error?: string;
 }
 
+/**
+ * Read-only operational counts from CallScheduler's `/ops/queue-metrics`
+ * (fetched server-side with the shared secret). COUNTS ONLY — never any lead
+ * field. Display-only: surfaced on the dashboard, NOT fed into the evaluator or
+ * incident tracker, so existing alerting behaviour is unchanged.
+ */
+export interface OpsMetricsSignal {
+  ok: boolean;
+  eligibleBacklog?: number;
+  inFlight?: number;
+  stuckCalling?: number;
+  reportsPending?: number;
+  reportsFailed?: number;
+  terminalsAwaitingReport?: number;
+  error?: string;
+}
+
 /** One poll's raw observations. Optional fields are absent when not configured. */
 export interface Signals {
   at: number;
@@ -43,6 +60,7 @@ export interface Signals {
   inbound?: ProbeResult;
   queue?: QueueSignal;
   heartbeat?: HeartbeatSignal;
+  ops?: OpsMetricsSignal;
 }
 
 /** Instantaneous per-check verdict for one poll (pre-debounce). */

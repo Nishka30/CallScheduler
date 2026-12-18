@@ -45,6 +45,18 @@ export const envSchema = z.object({
   GUIDED_BOOST_API_KEY: optionalString,
   HTTP_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(60_000).default(8_000),
 
+  // CallScheduler read-only ops-metrics endpoint (optional, display-only on the
+  // dashboard). Both the URL and the shared secret must be set to enable it; the
+  // secret is sent server-side in the X-Ops-Metrics-Key header and never exposed
+  // to the browser.
+  CALLSCHEDULER_OPS_METRICS_URL: optionalUrl,
+  CALLSCHEDULER_OPS_METRICS_KEY: optionalString,
+
+  // Operations dashboard (HTTP Basic Auth). Both must be set to enable
+  // /dashboard and /api/status; when either is missing those routes return 404.
+  DASHBOARD_USER: optionalString,
+  DASHBOARD_PASSWORD: optionalString,
+
   QUEUE_WARN: z.coerce.number().int().min(1).default(10),
   QUEUE_CRIT: z.coerce.number().int().min(1).default(20),
   OFFER_AGE_WARN_MS: z.coerce.number().int().min(0).default(1_800_000),
@@ -94,6 +106,19 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
 /** True when the GB caller-queue read is configured (the keystone signal). */
 export function queueCheckEnabled(env: Env): boolean {
   return typeof env.GUIDED_BOOST_API_KEY === 'string';
+}
+
+/** True when the password-protected operations dashboard is configured. */
+export function dashboardEnabled(env: Env): boolean {
+  return typeof env.DASHBOARD_USER === 'string' && typeof env.DASHBOARD_PASSWORD === 'string';
+}
+
+/** True when the CallScheduler ops-metrics endpoint is configured (URL + secret). */
+export function opsMetricsEnabled(env: Env): boolean {
+  return (
+    typeof env.CALLSCHEDULER_OPS_METRICS_URL === 'string' &&
+    typeof env.CALLSCHEDULER_OPS_METRICS_KEY === 'string'
+  );
 }
 
 /** True when email alerting via SMTP is configured; otherwise alerts are logged. */

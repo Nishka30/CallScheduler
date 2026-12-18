@@ -57,6 +57,37 @@ password) are attached only to the relevant request/transport and are never logg
    loop, `503` before the first loop or after a failed one, for an external uptime
    check.
 
+Both work **without SMTP** — the dashboard and these two signals give full visibility
+with email left entirely optional.
+
+## Operations dashboard
+
+A password-protected web dashboard reuses the same monitoring loop/evaluator — no
+extra service, no SMTP:
+
+- `GET /dashboard` — HTML; overall status, each monitored service's status/response
+  time, worker enabled/running + last poll + heartbeat age, Guided Boost queue
+  depth/oldest-offer age/past-deadline, open incidents + severity, the last completed
+  monitoring cycle, and whether the monitoring loop itself is healthy/stale. Auto-
+  refreshes every 30s and has a clear healthy and "waiting for first cycle" state.
+- `GET /api/status` — the same snapshot as JSON.
+- `GET /health` — unchanged: machine-readable, unauthenticated, correct status codes.
+
+Enable it by setting **both** `DASHBOARD_USER` and `DASHBOARD_PASSWORD`. When either is
+unset, `/dashboard` and `/api/status` return **404** (the dashboard is simply not
+exposed). Credentials use HTTP Basic Auth (constant-time compared); always serve the
+Watchdog over HTTPS so the header is encrypted.
+
+**Open it after deployment:** browse to `https://<watchdog-host>/dashboard` and enter
+the `DASHBOARD_USER` / `DASHBOARD_PASSWORD` you configured.
+
+Optionally, set `CALLSCHEDULER_OPS_METRICS_URL` (CallScheduler's `/ops/queue-metrics`)
+and `CALLSCHEDULER_OPS_METRICS_KEY` (matching its `OPS_METRICS_KEY`) to also show
+CallScheduler's internal queue counts — eligible backlog, in-flight, **stuck-calling**,
+status-report **pending/failed**, and **unreported terminals**. The secret is sent
+server-side only (never to the browser). These counts are **display-only**: they are
+not fed into incidents or alerts.
+
 ## Setup (local)
 
 ```bash

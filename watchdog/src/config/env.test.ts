@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { loadEnv, queueCheckEnabled, smtpConfigured } from './env.js';
+import {
+  loadEnv,
+  queueCheckEnabled,
+  smtpConfigured,
+  dashboardEnabled,
+  opsMetricsEnabled,
+} from './env.js';
 
 const minimal = { CALLSCHEDULER_HEALTH_URL: 'https://scheduler.example/health/ready' };
 
@@ -47,5 +53,29 @@ describe('loadEnv', () => {
       ALERT_EMAIL_FROM: 'wd@example',
     });
     expect(smtpConfigured(full)).toBe(true);
+  });
+
+  it('enables the dashboard only when both user and password are set', () => {
+    expect(dashboardEnabled(loadEnv(minimal))).toBe(false);
+    expect(dashboardEnabled(loadEnv({ ...minimal, DASHBOARD_USER: 'ops' }))).toBe(false);
+    expect(
+      dashboardEnabled(loadEnv({ ...minimal, DASHBOARD_USER: 'ops', DASHBOARD_PASSWORD: 'pw' })),
+    ).toBe(true);
+  });
+
+  it('enables the ops-metrics check only when both URL and key are set', () => {
+    expect(opsMetricsEnabled(loadEnv(minimal))).toBe(false);
+    expect(
+      opsMetricsEnabled(loadEnv({ ...minimal, CALLSCHEDULER_OPS_METRICS_URL: 'https://cs.example/ops/queue-metrics' })),
+    ).toBe(false);
+    expect(
+      opsMetricsEnabled(
+        loadEnv({
+          ...minimal,
+          CALLSCHEDULER_OPS_METRICS_URL: 'https://cs.example/ops/queue-metrics',
+          CALLSCHEDULER_OPS_METRICS_KEY: 'k',
+        }),
+      ),
+    ).toBe(true);
   });
 });
