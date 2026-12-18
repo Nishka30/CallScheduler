@@ -15,26 +15,29 @@ const MAX_SUMMARY_LENGTH = 2000;
  * call has been attempted is answered only here, by the `call_records` rows this
  * module owns.
  *
- * Duplicate-call prevention has two independent layers:
+ * Duplicate-call prevention has two independent layers, both now DB-enforced:
  *
  *   1. The version-guarded claim in `leadProcessing.repository.ts` serialises
  *      workers so only one ever reaches the call step for a given lead.
  *   2. `recordCallAttempt()` below refuses to open a second attempt while an
  *      earlier one is still unresolved, so a double-dial cannot happen even if
- *      the claim layer were bypassed.
+ *      the claim layer were bypassed. The transaction's check-then-insert alone
+ *      is not race-safe under READ COMMITTED (two concurrent inserts can both
+ *      see no active row); the partial unique index below is what actually
+ *      collapses that race to a single winner.
  *
- * NOTE (prepared, not applied). For a database-level guarantee that does not
- * depend on either layer, a partial unique index should be added when call
- * attempts are actually created in Phase 3:
+ * APPLIED (migration `20261016000000_call_records_active_unique_index`, live on
+ * the production database). The partial unique index gives a database-level
+ * guarantee that does not depend on either layer:
  *
  *   CREATE UNIQUE INDEX "call_records_active_leadId_key"
  *     ON "call_records" ("leadId")
  *     WHERE "status" IN ('PENDING', 'INITIATED', 'IN_PROGRESS', 'UNKNOWN');
  *
- * It is intentionally NOT added as a migration here (no migrations are applied
- * this round, and Prisma cannot express a partial unique index in the schema).
- * `recordCallAttempt()` already catches the resulting unique-constraint
- * violation, so applying that index later hardens this code without changing it.
+ * Prisma cannot express a partial unique index in `schema.prisma`, so it lives in
+ * that hand-written migration rather than the schema. `recordCallAttempt()`
+ * catches the resulting unique-constraint violation (P2002) and resolves the
+ * loser to the winner's attempt, so the index hardens this code transparently.
  */
 
 /**
@@ -68,11 +71,12 @@ export interface RecordCallAttemptResult {
 /**
  * Opens a new call-attempt record for a lead, exactly once while one is active.
  *
- * Concurrency-safe by construction: the check-and-insert runs in one
- * transaction, and a unique-constraint violation (from the prepared partial
- * index, once applied) is caught and resolved to the existing attempt. When two
- * callers race, exactly one gets `created: true`; the other sees the first
- * attempt and gets `created: false`.
+ * Concurrency-safe: the check-and-insert runs in one transaction, and the live
+ * `call_records_active_leadId_key` partial unique index collapses a concurrent
+ * race to a single winner — the loser's insert raises a unique-constraint
+ * violation (P2002) that is caught below and resolved to the existing attempt.
+ * When two callers race, exactly one gets `created: true`; the other sees the
+ * first attempt and gets `created: false`.
  *
  * Returns the existing unresolved attempt (with `created: false`) rather than
  * raising, so a caller can treat "already being called" as a no-op.
