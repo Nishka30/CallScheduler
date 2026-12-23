@@ -1,6 +1,6 @@
 import type { Server } from 'node:http';
 import { createApp } from './app.js';
-import { env } from './config/env.js';
+import { env, retellKeyRotationStatus } from './config/env.js';
 import { logger } from './lib/logger.js';
 import { disconnectPrisma } from './lib/prisma.js';
 import { createShutdownHandler } from './lib/shutdown.js';
@@ -61,7 +61,10 @@ function start(): void {
   const app = createApp();
 
   const server = app.listen(env.PORT, () => {
-    logger.info({ port: env.PORT, nodeEnv: env.NODE_ENV }, 'ai-caller server listening');
+    logger.info(
+      { port: env.PORT, nodeEnv: env.NODE_ENV, retellKeyRotation: retellKeyRotationStatus(env) },
+      'ai-caller server listening',
+    );
     // Start automatic lead polling/calling AFTER the listener is up. No-op unless
     // LEAD_WORKER_ENABLED is true; dialling stays gated by RETELL_CALLING_ENABLED.
     startLeadWorker(env);

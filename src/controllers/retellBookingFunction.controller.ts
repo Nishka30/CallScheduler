@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express';
-import { env } from '../config/env.js';
+import { activePreviousRetellKey, env } from '../config/env.js';
 import { processBookingFunction } from '../services/retellBookingFunction.service.js';
 
 /**
@@ -24,6 +24,7 @@ export async function retellBookingFunctionController(req: Request, res: Respons
     rawBody,
     signature,
     apiKey: env.RETELL_API_KEY,
+    previousApiKey: activePreviousRetellKey(env),
   });
 
   switch (result.status) {

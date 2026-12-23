@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 import { logger } from '../lib/logger.js';
-import { verifyRetellSignature } from '../integrations/retell/webhookVerify.js';
+import { matchRetellSignature, verifyRetellSignature } from '../integrations/retell/webhookVerify.js';
 import {
   BOOK_FUNCTION,
   GET_SLOTS_FUNCTION,
@@ -29,6 +29,8 @@ import {
   setCallRecordCustomerTz,
 } from '../repositories/callRecord.repository.js';
 import { findLatestAppointmentForLead } from '../repositories/appointmentRecord.repository.js';
+import { recordLifecycleEvent } from '../repositories/leadLifecycle.repository.js';
+import { prisma } from '../lib/prisma.js';
 import type { MeetingType } from '../integrations/leadApi/calendar.schemas.js';
 
 /**
@@ -54,6 +56,11 @@ export interface ProcessBookingFunctionInput {
   rawBody: string;
   signature: string | undefined;
   apiKey: string | undefined;
+  /**
+   * The OLD key during a zero-downtime rotation, already filtered for expiry by
+   * `activePreviousRetellKey()`. Undefined outside a rotation.
+   */
+  previousApiKey?: string | undefined;
   now?: number;
 }
 
@@ -89,6 +96,64 @@ export interface BookingFunctionDeps {
   book?: (request: BookingRequest) => Promise<BookingResult>;
   /** Persists the customer's confirmed timezone to the bound call record. */
   persistTimezone?: (callRecordId: string, timezone: string) => Promise<void>;
+  /**
+   * Runs `fn` while holding THE booking lock for a lead, or returns `undefined` without
+   * running it when another booking for that lead is in flight (Phase 3 BOOK-1). The
+   * default is a non-blocking, transaction-scoped Postgres advisory lock, so it is
+   * enforced across instances and released automatically if the process dies.
+   */
+  withBookingLock?: <T>(leadId: string, fn: () => Promise<T>) => Promise<T | undefined>;
+  /** True when this lead had an UNCERTAIN, unreconciled booking recently (may exist). */
+  findRecentUncertainBooking?: (leadId: string) => Promise<boolean>;
+  /** Records that a booking for this lead ended UNCERTAIN and unreconciled. */
+  recordUncertainBooking?: (leadId: string) => Promise<void>;
+}
+
+/** Namespace (first int32) of the per-lead booking advisory lock — distinct from the poll lock. */
+const BOOKING_LOCK_NAMESPACE = 0x424f_4f4b; // "BOOK"
+/**
+ * Upper bound for one booking under the lock: fresh availability (interactive, ≤8s) +
+ * the single-shot appointment POST + read-only reconciliation of an uncertain write
+ * (bounded retries). Generous so the lock is never released mid-booking.
+ */
+const BOOKING_LOCK_TIMEOUT_MS = 120_000;
+/** How long an UNCERTAIN, unreconciled booking blocks a re-book for the same lead. */
+export const UNCERTAIN_BOOKING_HOLD_MS = 24 * 60 * 60 * 1000;
+/** Lifecycle event code for an uncertain, unreconciled booking. */
+export const BOOKING_UNCERTAIN_EVENT = 'booking_uncertain';
+
+async function defaultBookingLock<T>(
+  leadId: string,
+  fn: () => Promise<T>,
+): Promise<T | undefined> {
+  return prisma.$transaction(
+    async (tx) => {
+      const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`
+        SELECT pg_try_advisory_xact_lock(${BOOKING_LOCK_NAMESPACE}::int4, hashtext(${leadId})) AS locked`;
+      if (rows[0]?.locked !== true) return undefined;
+      return fn();
+    },
+    { timeout: BOOKING_LOCK_TIMEOUT_MS, maxWait: 5_000 },
+  );
+}
+
+async function defaultFindRecentUncertainBooking(leadId: string): Promise<boolean> {
+  const since = new Date(Date.now() - UNCERTAIN_BOOKING_HOLD_MS);
+  const hit = await prisma.leadLifecycleEvent.findFirst({
+    where: { leadId, event: BOOKING_UNCERTAIN_EVENT, createdAt: { gte: since } },
+    select: { id: true },
+  });
+  return hit !== null;
+}
+
+async function defaultRecordUncertainBooking(leadId: string): Promise<void> {
+  await recordLifecycleEvent({
+    leadId,
+    event: BOOKING_UNCERTAIN_EVENT,
+    status: 'uncertain',
+    reason: 'booking_unreconciled',
+    detail: 'Booking write outcome unknown and not reconciled; re-booking blocked for review.',
+  });
 }
 
 /** How many slots to offer the agent at once. */
@@ -149,15 +214,18 @@ export async function processBookingFunction(
   if (!input.signature) {
     return { status: 'unauthorized', reason: 'missing signature header' };
   }
-  if (
-    !verify(
-      input.rawBody,
-      input.apiKey,
-      input.signature,
-      input.now === undefined ? {} : { now: input.now },
-    )
-  ) {
+  const keySlot = matchRetellSignature(
+    input.rawBody,
+    input.signature,
+    { primary: input.apiKey, previous: input.previousApiKey },
+    input.now === undefined ? {} : { now: input.now },
+    verify,
+  );
+  if (keySlot === null) {
     return { status: 'unauthorized', reason: 'invalid signature' };
+  }
+  if (keySlot === 'previous') {
+    logger.warn({ keySlot, route: 'booking_tool' }, 'retell signature verified with PREVIOUS api key');
   }
 
   // 2. Parse the envelope.
@@ -362,7 +430,31 @@ async function handleBook(
   // Persist the same confirmed timezone used for the booking.
   await persistConfirmedTimezone(callRecordId, tz, deps);
 
-  // 4. Idempotency: if this lead is already booked, return that — never rebook.
+  // 4. Serialise bookings for this lead (Phase 3 BOOK-1). The upstream appointment POST
+  // is not idempotent and appointment_records.leadId is not unique, so the existing-
+  // appointment check, the booking and its persistence must run as ONE critical section:
+  // a racing duplicate (Retell retry / replay while the first booking is in flight)
+  // stands down instead of booking a second appointment.
+  const withLock = deps.withBookingLock ?? defaultBookingLock;
+  const locked = await withLock(leadId, () =>
+    bookUnderLock(leadId, args, tz, personKey, deps),
+  );
+  if (locked === undefined) {
+    logger.info({ leadId }, 'booking function: another booking for this lead is in flight');
+    return bookInProgress();
+  }
+  return locked;
+}
+
+/** The critical section of a booking; runs only while holding the lead's booking lock. */
+async function bookUnderLock(
+  leadId: string,
+  args: z.infer<typeof bookArgsSchema>,
+  tz: string,
+  personKey: string | undefined,
+  deps: BookingFunctionDeps,
+): Promise<BookingFunctionResult> {
+  // Idempotency: if this lead is already booked, return that — never rebook.
   const findExisting = deps.findExistingAppointment ?? defaultFindExistingAppointment;
   const existing = await findExisting(leadId);
   if (existing) {
@@ -380,6 +472,14 @@ async function handleBook(
         ...(existing.startsAt ? { starts_at: existing.startsAt.toISOString() } : {}),
       },
     };
+  }
+
+  // An earlier booking for this lead ended UNCERTAIN and was not reconciled: the
+  // appointment MAY already exist upstream, so never book again automatically.
+  const findUncertain = deps.findRecentUncertainBooking ?? defaultFindRecentUncertainBooking;
+  if (await findUncertain(leadId)) {
+    logger.warn({ leadId }, 'booking function: prior uncertain booking unreconciled; not re-booking');
+    return bookInProgress();
   }
 
   // Re-read FRESH availability: it carries the routing mode and lets us confirm
@@ -429,7 +529,34 @@ async function handleBook(
   };
 
   const result = deps.book ? await deps.book(request) : await bookAppointment(request);
+  if (result.outcome === 'uncertain') {
+    // Persist the uncertainty BEFORE answering, so any retry (even on another instance)
+    // refuses to book. Best-effort: the lock already covered the concurrent case.
+    const recordUncertain = deps.recordUncertainBooking ?? defaultRecordUncertainBooking;
+    try {
+      await recordUncertain(leadId);
+    } catch (error) {
+      logger.error(
+        { leadId, err: error instanceof Error ? error.name : 'unknown' },
+        'booking function: failed to record the uncertain booking marker',
+      );
+    }
+  }
   return mapBookingResult(leadId, result);
+}
+
+/** The booking is in flight or its outcome is unconfirmed: never book again. */
+function bookInProgress(): BookingFunctionResult {
+  return {
+    status: 'ok',
+    operation: 'book',
+    payload: {
+      booked: false,
+      booking_in_progress: true,
+      reason:
+        'This consultation booking is already being confirmed. Do not try to book again — tell the customer it is being finalised and they will receive a confirmation shortly.',
+    },
+  };
 }
 
 function mapBookingResult(leadId: string, result: BookingResult): BookingFunctionResult {

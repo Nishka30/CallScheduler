@@ -705,6 +705,79 @@ export async function setCallRecordCustomerTz(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Orphaned-attempt observability + safe resolution
+//
+// An orphan is a NON-TERMINAL attempt that never got a provider call id — a crash
+// in the window between the provider accepting the dial and `attachProviderCallId`
+// persisting. It can never match a webhook (those key on `retellCallId`), yet the
+// partial unique index counts it as active, so it permanently occupies the lead's
+// active-attempt slot and silently blocks every future dial for that lead. These
+// helpers make the leak observable, and resolve it safely (caller-gated on lead state).
+// ---------------------------------------------------------------------------
+
+/**
+ * Counts orphaned active attempts (no provider id, still unresolved, older than
+ * `olderThan`). Read-only; safe to run every sweep regardless of whether reaping is on.
+ */
+export async function countOrphanedCallRecords(olderThan: Date): Promise<number> {
+  return prisma.callRecord.count({
+    where: {
+      retellCallId: null,
+      status: { in: [...UNRESOLVED_STATUSES] },
+      createdAt: { lte: olderThan },
+    },
+  });
+}
+
+export interface OrphanedCallRecord {
+  id: string;
+  leadId: string;
+  status: CallStatus;
+  createdAt: Date;
+}
+
+/** Orphaned active attempts (no provider id, unresolved, older than `olderThan`), oldest first. */
+export async function findOrphanedCallRecords(
+  olderThan: Date,
+  limit: number,
+): Promise<OrphanedCallRecord[]> {
+  return prisma.callRecord.findMany({
+    where: {
+      retellCallId: null,
+      status: { in: [...UNRESOLVED_STATUSES] },
+      createdAt: { lte: olderThan },
+    },
+    orderBy: { createdAt: 'asc' },
+    take: limit,
+    select: { id: true, leadId: true, status: true, createdAt: true },
+  });
+}
+
+/**
+ * Resolves an orphaned attempt (no provider id) to CANCELED so it stops occupying the
+ * lead's active-attempt slot. Guarded on `retellCallId IS NULL` AND a still-unresolved
+ * status, so an id that attached in the meantime (the dial DID persist after all), or a
+ * terminal state reached another way, is never clobbered. Resolving is only SAFE for a
+ * lead no longer in an active calling state — the caller (the reaper) enforces that; this
+ * writer performs only the guarded transition and sets no outcome/note. Returns true when
+ * exactly one orphan was resolved.
+ */
+export async function cancelOrphanedCallAttempt(
+  callRecordId: string,
+  now: Date = new Date(),
+): Promise<boolean> {
+  const { count } = await prisma.callRecord.updateMany({
+    where: { id: callRecordId, retellCallId: null, status: { in: [...UNRESOLVED_STATUSES] } },
+    data: {
+      status: CallStatus.CANCELED,
+      disconnectionReason: 'orphaned_unreconciled',
+      endedAt: now,
+    },
+  });
+  return count === 1;
+}
+
 /** Marks a never-dialled attempt as FAILED by its id (no provider call id exists). */
 export async function markCallAttemptFailed(
   callRecordId: string,

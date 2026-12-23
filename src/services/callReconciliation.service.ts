@@ -1,3 +1,4 @@
+import { ProcessingStatus } from '@prisma/client';
 import { env, type Env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { LeadApiClient } from '../integrations/leadApi/client.js';
@@ -7,10 +8,32 @@ import {
   findEligibleNotCalled,
   reconcileStuckCalling,
   requeueStuckProcessing,
+  findByLeadId,
   type ReconcileLead,
 } from '../repositories/leadProcessing.repository.js';
+import {
+  countOrphanedCallRecords,
+  findOrphanedCallRecords,
+  cancelOrphanedCallAttempt,
+  type OrphanedCallRecord,
+} from '../repositories/callRecord.repository.js';
 import { initiateCallForLead, type OrchestratorResult } from './callOrchestrator.service.js';
 import { enqueueReviewNote } from './reviewNoteDelivery.service.js';
+
+/**
+ * Processing states in which a lead could still be dialled — automatically (poll /
+ * ELIGIBLE backstop / retry sweep) or because a call is in flight. The orphan reaper
+ * NEVER resolves an orphan while its lead is in one of these, so freeing the slot can
+ * never enable an automatic second dial; only a resolved lead (NEEDS_REVIEW / terminal)
+ * is reapable, and dialling such a lead is a deliberate operator action.
+ */
+const ACTIVE_CALLING_STATUSES: ReadonlySet<ProcessingStatus> = new Set([
+  ProcessingStatus.PENDING,
+  ProcessingStatus.ELIGIBLE,
+  ProcessingStatus.PROCESSING,
+  ProcessingStatus.CALLING,
+  ProcessingStatus.RETRY_PENDING,
+]);
 
 /**
  * Reconciliation sweep that recovers leads stranded in an in-progress state by a
@@ -49,6 +72,12 @@ export interface CallReconcileConfig {
    * (stuck CALLING -> NEEDS_REVIEW, stuck PROCESSING -> ELIGIBLE) remain safe and run.
    */
   eligibleBackstopEnabled?: boolean;
+  /**
+   * When true, Phase 4 CANCELS orphaned call attempts (default off). Counting orphans is
+   * always on regardless. Reaping only ever touches an orphan whose lead is not in an
+   * active calling state, so it can never enable an automatic dial.
+   */
+  orphanReapEnabled?: boolean;
 }
 
 export interface CallReconcileSummary {
@@ -57,6 +86,10 @@ export interface CallReconcileSummary {
   stuckProcessing: number;
   requeuedProcessing: number;
   eligibleBackstop: number;
+  /** Orphaned active CallRecords observed (no provider id, past the stuck timeout). Always counted. */
+  orphanedCallRecords: number;
+  /** Orphaned attempts resolved to CANCELED this cycle (0 when reaping is off). */
+  reapedOrphans: number;
   /** Orchestrator hand-offs that returned without throwing. NOT a count of dials. */
   backstopAttempted: number;
   /** Per-lead orchestrator outcome of each hand-off (e.g. call_initiated,
@@ -75,6 +108,10 @@ export interface CallReconcileDeps {
   requeueStuckProcessing?: (id: string, version: number, now: Date) => Promise<boolean>;
   callInitiator?: (leadId: string) => Promise<OrchestratorResult>;
   enqueueReviewNote?: (leadId: string, reason: string, detail?: string) => Promise<unknown>;
+  countOrphanedCallRecords?: (olderThan: Date) => Promise<number>;
+  findOrphanedCallRecords?: (olderThan: Date, limit: number) => Promise<OrphanedCallRecord[]>;
+  cancelOrphanedCallAttempt?: (id: string, now: Date) => Promise<boolean>;
+  findLeadStatus?: (leadId: string) => Promise<{ status: ProcessingStatus } | null>;
   now?: () => number;
 }
 
@@ -87,6 +124,10 @@ export class CallReconciliationSweeper {
   private readonly requeueStuckProcessing: NonNullable<CallReconcileDeps['requeueStuckProcessing']>;
   private readonly callInitiator: NonNullable<CallReconcileDeps['callInitiator']>;
   private readonly enqueueReviewNote: NonNullable<CallReconcileDeps['enqueueReviewNote']>;
+  private readonly countOrphanedCallRecords: NonNullable<CallReconcileDeps['countOrphanedCallRecords']>;
+  private readonly findOrphanedCallRecords: NonNullable<CallReconcileDeps['findOrphanedCallRecords']>;
+  private readonly cancelOrphanedCallAttempt: NonNullable<CallReconcileDeps['cancelOrphanedCallAttempt']>;
+  private readonly findLeadStatus: NonNullable<CallReconcileDeps['findLeadStatus']>;
   private readonly now: () => number;
 
   constructor(config: CallReconcileConfig, deps: CallReconcileDeps = {}) {
@@ -100,6 +141,10 @@ export class CallReconciliationSweeper {
     this.enqueueReviewNote =
       deps.enqueueReviewNote ??
       ((leadId, reason, detail) => enqueueReviewNote(leadId, reason, detail));
+    this.countOrphanedCallRecords = deps.countOrphanedCallRecords ?? countOrphanedCallRecords;
+    this.findOrphanedCallRecords = deps.findOrphanedCallRecords ?? findOrphanedCallRecords;
+    this.cancelOrphanedCallAttempt = deps.cancelOrphanedCallAttempt ?? cancelOrphanedCallAttempt;
+    this.findLeadStatus = deps.findLeadStatus ?? ((leadId) => findByLeadId(leadId));
     this.now = deps.now ?? (() => Date.now());
   }
 
@@ -110,6 +155,8 @@ export class CallReconciliationSweeper {
       stuckProcessing: 0,
       requeuedProcessing: 0,
       eligibleBackstop: 0,
+      orphanedCallRecords: 0,
+      reapedOrphans: 0,
       backstopAttempted: 0,
       backstopOutcomes: {},
       races: 0,
@@ -214,6 +261,47 @@ export class CallReconciliationSweeper {
       }
     }
 
+    // Phase 4: orphaned CallRecord observability (+ optional safe reaping). An orphan is a
+    // non-terminal attempt with NO provider call id — left by a crash between the provider
+    // accepting the dial and `attachProviderCallId` persisting. It can never match a webhook,
+    // yet the partial unique index counts it as active, so it holds the lead's active-attempt
+    // slot forever and silently blocks any future dial for that lead. Counting is always on so
+    // the leak is never silent; resolving it is behind `orphanReapEnabled` and only ever
+    // touches an orphan whose lead is NOT in an active calling state, so it can never enable
+    // an automatic second dial. Error-contained like every other phase.
+    try {
+      const orphanOlderThan = new Date(nowMs - this.config.stuckCallingMs);
+      summary.orphanedCallRecords = await this.countOrphanedCallRecords(orphanOlderThan);
+      if (summary.orphanedCallRecords > 0) {
+        logger.warn(
+          {
+            orphanedCallRecords: summary.orphanedCallRecords,
+            reapEnabled: this.config.orphanReapEnabled === true,
+          },
+          'call reconciliation: orphaned active call records detected (no provider id; crash-window leak)',
+        );
+      }
+      if (this.config.orphanReapEnabled === true && summary.orphanedCallRecords > 0) {
+        const orphans = await this.findOrphanedCallRecords(orphanOlderThan, this.config.batchSize);
+        for (const orphan of orphans.slice(0, this.config.maxPerCycle)) {
+          const lead = await this.findLeadStatus(orphan.leadId);
+          // Only resolve when the lead is NOT in an active calling state. Then no sweep or
+          // poll will auto-dial it, so freeing the slot cannot cause a second call; a later
+          // dial would be a deliberate operator decision on an already-reviewed lead.
+          if (lead && ACTIVE_CALLING_STATUSES.has(lead.status)) continue;
+          const reaped = await this.cancelOrphanedCallAttempt(orphan.id, new Date(nowMs));
+          if (reaped) summary.reapedOrphans += 1;
+          else summary.races += 1;
+        }
+      }
+    } catch (error) {
+      summary.errors += 1;
+      logger.error(
+        { err: error instanceof Error ? error.name : 'unknown' },
+        'call reconciliation: orphan-reaper phase failed (other phases already ran)',
+      );
+    }
+
     logger.info(summary, 'call reconciliation sweep complete');
     return summary;
   }
@@ -233,6 +321,7 @@ export function buildCallReconciliationSweeper(
       eligibleBackstopMs: config.LEAD_ELIGIBLE_BACKSTOP_MS,
       maxPerCycle: config.LEAD_RECONCILE_MAX_PER_CYCLE,
       batchSize: config.LEAD_RECONCILE_BATCH_SIZE,
+      orphanReapEnabled: config.LEAD_ORPHAN_REAP_ENABLED,
     },
     { callInitiator: (leadId) => initiateCallForLead(leadId, { config, leadApiClient: client }) },
   );
@@ -265,5 +354,6 @@ export function buildQueueCallReconciliationSweeper(
     maxPerCycle: config.LEAD_RECONCILE_MAX_PER_CYCLE,
     batchSize: config.LEAD_RECONCILE_BATCH_SIZE,
     eligibleBackstopEnabled: false,
+    orphanReapEnabled: config.LEAD_ORPHAN_REAP_ENABLED,
   });
 }

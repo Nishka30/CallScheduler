@@ -15,6 +15,10 @@ const getCallRecordDetail = vi.fn();
 vi.mock('../src/repositories/callRecord.repository.js', () => ({
   listCallRecords: (...a: unknown[]) => listCallRecords(...a),
   getCallRecordDetail: (...a: unknown[]) => getCallRecordDetail(...a),
+  // Present so the module graph (leadWorker → callReconciliation) loads; not exercised here.
+  countOrphanedCallRecords: vi.fn().mockResolvedValue(0),
+  findOrphanedCallRecords: vi.fn().mockResolvedValue([]),
+  cancelOrphanedCallAttempt: vi.fn().mockResolvedValue(false),
 }));
 
 const { createApp } = await import('../src/app.js');

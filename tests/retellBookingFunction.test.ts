@@ -52,6 +52,11 @@ function deps(overrides: Partial<BookingFunctionDeps> = {}): BookingFunctionDeps
     findExistingAppointment: () => Promise.resolve(null),
     offerSlots: () => Promise.resolve(offer()),
     book: () => Promise.resolve(booked),
+    // Phase 3 BOOK-1 seams: an uncontended lock and no prior uncertain booking. The
+    // race/uncertainty behaviour itself is covered in tests/bookingRace.test.ts.
+    withBookingLock: (_leadId, fn) => fn(),
+    findRecentUncertainBooking: () => Promise.resolve(false),
+    recordUncertainBooking: () => Promise.resolve(),
     ...overrides,
   };
 }

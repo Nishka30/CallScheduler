@@ -1,6 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { env, isProduction } from '../config/env.js';
 import { logger } from './logger.js';
+import { timeDbQuery } from './dbTiming.js';
 
 /**
  * True for the query-engine's standard "Unique constraint failed" message -
@@ -44,7 +45,16 @@ function createPrismaClient() {
     logger.error({ prisma: event.message }, 'prisma error');
   });
 
-  return client;
+  // PERF-4: count + time every operation (model and raw) for the current HTTP
+  // request. Records a duration only — never the model args or SQL. `$on` must
+  // be registered on the base client above, before extending.
+  return client.$extends({
+    query: {
+      $allOperations({ args, query }) {
+        return timeDbQuery(() => query(args));
+      },
+    },
+  });
 }
 
 export type AppPrismaClient = ReturnType<typeof createPrismaClient>;

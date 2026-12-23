@@ -286,3 +286,19 @@ export async function stopCallerQueueWorker(): Promise<void> {
   await active.stop();
   active = null;
 }
+
+/**
+ * Queue-worker status for the health endpoint, or a disabled placeholder (Phase 3
+ * MON-2: the production calling path runs this worker, so it must be observable).
+ */
+export function getCallerQueueWorkerStatus(): CallerQueueWorkerStatus {
+  if (active) return active.getStatus();
+  return {
+    enabled: env.CALLER_QUEUE_ENABLED,
+    running: false,
+    polling: false,
+    consecutiveErrors: 0,
+    cyclesCompleted: 0,
+    intervalMs: env.CALLER_QUEUE_POLL_INTERVAL_MS,
+  };
+}

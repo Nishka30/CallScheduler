@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express';
 import { getLiveness, getReadiness } from '../services/health.service.js';
-import { getLeadWorkerStatus } from '../services/leadWorker.service.js';
+import { getCallingWorkerStatus } from '../services/workerStatus.service.js';
 
 /** GET /health - liveness. Always 200 while the process can serve requests. */
 export function healthCheck(_req: Request, res: Response): void {
@@ -22,7 +22,10 @@ export async function readinessCheck(_req: Request, res: Response): Promise<void
  * running (e.g. crashed loop) so an orchestrator can alert.
  */
 export function workerStatus(_req: Request, res: Response): void {
-  const status = getLeadWorkerStatus();
+  // Reports the worker that actually does the calling (caller-queue in production),
+  // never just the LeadWorker (Phase 3 MON-2). No lastError/lastSummary: this route
+  // is unauthenticated.
+  const status = getCallingWorkerStatus();
   const unhealthy = status.enabled && !status.running;
   res.status(unhealthy ? 503 : 200).json(status);
 }

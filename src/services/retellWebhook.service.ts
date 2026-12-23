@@ -1,7 +1,7 @@
 import { CallStatus, type Prisma, type CallRecord } from '@prisma/client';
 import { env, type Env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
-import { verifyRetellSignature } from '../integrations/retell/webhookVerify.js';
+import { matchRetellSignature } from '../integrations/retell/webhookVerify.js';
 import {
   isSupportedEvent,
   retellWebhookEventSchema,
@@ -48,6 +48,11 @@ export interface ProcessWebhookInput {
   signature: string | undefined;
   /** Verification secret — the Retell API key (Retell signs with it). */
   apiKey: string | undefined;
+  /**
+   * The OLD key during a zero-downtime rotation, already filtered for expiry by
+   * `activePreviousRetellKey()`. Undefined outside a rotation.
+   */
+  previousApiKey?: string | undefined;
   /** Injected for tests; passed to the replay-window check and retry scheduling. */
   now?: number;
   /** Config override (defaults to the process env). */
@@ -75,14 +80,18 @@ export async function processRetellWebhook(input: ProcessWebhookInput): Promise<
     return { status: 'unauthorized', reason: 'missing signature header' };
   }
 
-  const signatureValid = verifyRetellSignature(
+  const keySlot = matchRetellSignature(
     input.rawBody,
-    input.apiKey,
     input.signature,
+    { primary: input.apiKey, previous: input.previousApiKey },
     input.now === undefined ? {} : { now: input.now },
   );
-  if (!signatureValid) {
+  if (keySlot === null) {
     return { status: 'unauthorized', reason: 'invalid signature' };
+  }
+  if (keySlot === 'previous') {
+    // Rotation telemetry: must fall to zero before the old key is removed.
+    logger.warn({ keySlot, route: 'webhook' }, 'retell signature verified with PREVIOUS api key');
   }
 
   let json: unknown;

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ProcessingStatus } from '@prisma/client';
 import {
   CallReconciliationSweeper,
   buildQueueCallReconciliationSweeper,
@@ -35,6 +36,10 @@ let reconcileStuckCalling: ReturnType<typeof vi.fn>;
 let requeueStuckProcessing: ReturnType<typeof vi.fn>;
 let callInitiator: ReturnType<typeof vi.fn>;
 let enqueueReviewNote: ReturnType<typeof vi.fn>;
+let countOrphanedCallRecords: ReturnType<typeof vi.fn>;
+let findOrphanedCallRecords: ReturnType<typeof vi.fn>;
+let cancelOrphanedCallAttempt: ReturnType<typeof vi.fn>;
+let findLeadStatus: ReturnType<typeof vi.fn>;
 
 function sweeper(config = cfg()) {
   return new CallReconciliationSweeper(config, {
@@ -45,9 +50,21 @@ function sweeper(config = cfg()) {
     requeueStuckProcessing,
     callInitiator,
     enqueueReviewNote,
+    countOrphanedCallRecords,
+    findOrphanedCallRecords,
+    cancelOrphanedCallAttempt,
+    findLeadStatus,
     now: () => NOW,
   });
 }
+
+const orphan = (o: Record<string, unknown> = {}) => ({
+  id: 'c1',
+  leadId: 'l1',
+  status: 'PENDING',
+  createdAt: new Date(NOW - 3_600_000),
+  ...o,
+});
 
 const lead = (o: Record<string, unknown> = {}) => ({
   id: 'p1',
@@ -65,6 +82,10 @@ beforeEach(() => {
   requeueStuckProcessing = vi.fn().mockResolvedValue(true);
   callInitiator = vi.fn().mockResolvedValue({ outcome: 'call_initiated', leadId: 'l1' });
   enqueueReviewNote = vi.fn().mockResolvedValue('sent');
+  countOrphanedCallRecords = vi.fn().mockResolvedValue(0);
+  findOrphanedCallRecords = vi.fn().mockResolvedValue([]);
+  cancelOrphanedCallAttempt = vi.fn().mockResolvedValue(true);
+  findLeadStatus = vi.fn().mockResolvedValue(null);
 });
 
 describe('CallReconciliationSweeper', () => {
@@ -147,6 +168,86 @@ describe('CallReconciliationSweeper', () => {
 
     expect(summary.errors).toBeGreaterThanOrEqual(1);
     expect(requeueStuckProcessing).toHaveBeenCalled(); // processing phase still ran
+  });
+});
+
+describe('CallReconciliationSweeper — orphaned CallRecord phase (F3)', () => {
+  it('always COUNTS orphans (observability) but never cancels when reaping is off', async () => {
+    countOrphanedCallRecords.mockResolvedValue(2);
+
+    const summary = await sweeper(cfg()).runSweep(); // orphanReapEnabled undefined (off)
+
+    expect(countOrphanedCallRecords).toHaveBeenCalledWith(new Date(NOW - 1_800_000));
+    expect(summary.orphanedCallRecords).toBe(2);
+    expect(summary.reapedOrphans).toBe(0);
+    expect(findOrphanedCallRecords).not.toHaveBeenCalled();
+    expect(cancelOrphanedCallAttempt).not.toHaveBeenCalled();
+  });
+
+  it('with reaping ON, cancels an orphan whose lead is RESOLVED (NEEDS_REVIEW)', async () => {
+    countOrphanedCallRecords.mockResolvedValue(1);
+    findOrphanedCallRecords.mockResolvedValue([orphan()]);
+    findLeadStatus.mockResolvedValue({ status: ProcessingStatus.NEEDS_REVIEW });
+
+    const summary = await sweeper(cfg({ orphanReapEnabled: true })).runSweep();
+
+    expect(cancelOrphanedCallAttempt).toHaveBeenCalledWith('c1', new Date(NOW));
+    expect(summary.reapedOrphans).toBe(1);
+  });
+
+  it('with reaping ON, cancels an orphan whose lead row is gone (null)', async () => {
+    countOrphanedCallRecords.mockResolvedValue(1);
+    findOrphanedCallRecords.mockResolvedValue([orphan()]);
+    findLeadStatus.mockResolvedValue(null);
+
+    const summary = await sweeper(cfg({ orphanReapEnabled: true })).runSweep();
+
+    expect(cancelOrphanedCallAttempt).toHaveBeenCalledWith('c1', new Date(NOW));
+    expect(summary.reapedOrphans).toBe(1);
+  });
+
+  it('with reaping ON, NEVER cancels an orphan whose lead is still CALLING (no double-dial risk)', async () => {
+    countOrphanedCallRecords.mockResolvedValue(1);
+    findOrphanedCallRecords.mockResolvedValue([orphan()]);
+    findLeadStatus.mockResolvedValue({ status: ProcessingStatus.CALLING });
+
+    const summary = await sweeper(cfg({ orphanReapEnabled: true })).runSweep();
+
+    expect(cancelOrphanedCallAttempt).not.toHaveBeenCalled();
+    expect(summary.reapedOrphans).toBe(0);
+  });
+
+  it('with reaping ON, leaves an orphan whose lead is ELIGIBLE (could still be dialled)', async () => {
+    countOrphanedCallRecords.mockResolvedValue(1);
+    findOrphanedCallRecords.mockResolvedValue([orphan()]);
+    findLeadStatus.mockResolvedValue({ status: ProcessingStatus.ELIGIBLE });
+
+    const summary = await sweeper(cfg({ orphanReapEnabled: true })).runSweep();
+
+    expect(cancelOrphanedCallAttempt).not.toHaveBeenCalled();
+    expect(summary.reapedOrphans).toBe(0);
+  });
+
+  it('counts a lost reap CAS race without throwing', async () => {
+    countOrphanedCallRecords.mockResolvedValue(1);
+    findOrphanedCallRecords.mockResolvedValue([orphan()]);
+    findLeadStatus.mockResolvedValue({ status: ProcessingStatus.COMPLETED });
+    cancelOrphanedCallAttempt.mockResolvedValue(false); // an id attached between read and write
+
+    const summary = await sweeper(cfg({ orphanReapEnabled: true })).runSweep();
+
+    expect(summary.reapedOrphans).toBe(0);
+    expect(summary.races).toBe(1);
+  });
+
+  it('contains an orphan-phase error so the summary still returns', async () => {
+    countOrphanedCallRecords.mockRejectedValue(new Error('db blip'));
+    findStuckProcessing.mockResolvedValue([lead()]);
+
+    const summary = await sweeper(cfg({ orphanReapEnabled: true })).runSweep();
+
+    expect(summary.errors).toBeGreaterThanOrEqual(1);
+    expect(summary.requeuedProcessing).toBe(1); // earlier phases still ran
   });
 });
 
