@@ -1,0 +1,48 @@
+# Scheduled deeper checks (nightly + on demand). Slower than the PR gate, still fully
+# self-contained: throwaway PostgreSQL inside the runner, no production access.
+name: deep
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ops-metrics-volume:
+    name: Ops/historical-metrics query cost at 10k / 100k leads
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - name: Measure (fails the job if the 100k-lead historical p95 exceeds 2s)
+        env:
+          TIERS: '10000,100000'
+          LOAD_OUT: ops-load.json
+        run: |
+          npx tsx scripts/load/ops-metrics-load.ts
+          node -e "const r=require('./ops-load.json').results.at(-1);console.log(JSON.stringify(r));if(r.historicalMs.p95>2000)process.exit(1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ops-load
+          path: ops-load.json
+
+  full-audit:
+    name: Full dependency audit incl. dev (report)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm audit || true
+      - run: cd watchdog && npm audit || true

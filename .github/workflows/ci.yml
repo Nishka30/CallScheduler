@@ -1,0 +1,92 @@
+# Pull-request / push release gate for the CallScheduler repository (CallScheduler +
+# Watchdog packages + the shared cross-service contract fixtures in contracts/).
+# Every job must pass before merge. No secrets and no network access to production:
+# the real-PostgreSQL harness starts a throwaway PostgreSQL 17 inside the runner.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  callscheduler:
+    name: CallScheduler — typecheck · lint · build · unit/contract/failure-injection tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      # `prisma validate` resolves env("DATABASE_URL") but never connects. CI has no .env, so
+      # give it a dummy, non-secret, unreachable URL (TEST-3b) instead of a real credential.
+      - run: npx prisma validate
+        env:
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:1/prisma_validate_only
+      - run: npm run verify
+
+  callscheduler-postgres:
+    name: CallScheduler — real PostgreSQL (migration sequence, locks, concurrency)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      # Starts a disposable embedded PostgreSQL 17, runs `prisma migrate deploy`, then the
+      # tests/pg suite (BOOK-1 advisory lock, uncertain marker, double-dial index).
+      - run: npm run test:pg
+
+  watchdog:
+    name: Watchdog — typecheck · lint · build · tests (incl. /health/worker contract)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: watchdog
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: watchdog/package-lock.json
+      - run: npm ci
+      - run: npm run verify
+
+  security:
+    name: Dependency audit (blocks on critical; reports high)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: CallScheduler production dependencies — block on critical
+        run: npm audit --omit=dev --audit-level=critical
+      - name: Watchdog production dependencies — block on critical
+        working-directory: watchdog
+        run: npm audit --omit=dev --audit-level=critical
+      # High advisories are tracked in docs/platform-excellence/security-assessment.md
+      # (reachability + upgrade plan). Reported, not blocking, until that plan lands.
+      - name: Report high advisories (non-blocking)
+        continue-on-error: true
+        run: |
+          npm audit --omit=dev --audit-level=high
+          cd watchdog && npm audit --omit=dev --audit-level=high

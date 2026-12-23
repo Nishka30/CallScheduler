@@ -1,0 +1,127 @@
+# Platform-Excellence Findings Register (Phase 3)
+
+> Master table. Every finding: **ID · severity · evidence · correction · status · verification**.
+> Status: **FIXED** (implemented + verified locally) · **PROPOSED** (needs owner decision / production
+> change — not done) · **DEFERRED** (deliberately postponed, reason given) · **DONE** (non-defect work item) ·
+> **NOT VERIFIED** (insufficient evidence).
+> Verification level: **U** unit/integration (in-memory or mocked) · **PG** real disposable PostgreSQL 17
+> (independent connections) · **C** cross-service contract · **M** mutation-checked (the test was shown to
+> fail when the fix is removed) · **PROD-RO** read-only production observation (Render API / logs).
+> Nothing here is committed, pushed, deployed or migrated. Date: 2026-12-23.
+
+## Baseline (verified, not assumed)
+
+| Item | Evidence | Result |
+|---|---|---|
+| Git | both repos `master` = origin (0/0); CS HEAD `8874c54`, Inbound HEAD `bc52997`; FIX-1..7 uncommitted | preserved |
+| Deployed vs local | Render live: CS `8874c54`, Watchdog `81b7443`, Inbound `af2e55d` (`bc52997` is docs-only) | no drift beyond the uncommitted work (PROD-RO) |
+| Production worker mode | CS startup log: `LEAD_WORKER_ENABLED=false`, caller-queue worker started, 30s | PROD-RO |
+| Production alerting | Watchdog startup log: `"email":false` — "alerts will be LOGGED, not emailed" | PROD-RO |
+| Production queue | 4 days of CS `queue health snapshot` logs: all metrics 0; 0 `queue alert` lines (calling disabled) | PROD-RO |
+| Render health checks | `healthCheckPath: ""` on all three services | PROD-RO |
+| Migrations | CS: manual `prisma migrate deploy` (not at boot). Inbound: at boot, advisory-locked | constraint |
+
+## Security
+
+| ID | Sev | Finding & evidence | Correction | Status | Verif. |
+|---|---|---|---|---|---|
+| SEC-1 | HIGH | Inbound `identify_caller` sent the LLM-supplied `phone_number` (not the telecom caller id) to Guided Boost and trusted `verified_by_phone` → a caller *saying* a victim's number was "verified" and got trip/payment/consultation details. Also: an unparseable spoken number silently skipped the lookup | verification honoured only when the number GB judged is the normalised telecom caller id; spoken numbers identify but never verify; unparseable → caller id; `phoneSource` traced | **FIXED** | U, M |
+| SEC-2 | HIGH | `get_lead` preferred `args.lead_id` → any lead's name/destination/status/agent/person_key | `resolveCallLead`: only the server-resolved lead; foreign id refused + logged | **FIXED** | U, M |
+| SEC-3 | HIGH | `add_call_note` (live, non-idempotent) and `update_lead` (dormant) wrote to `args.lead_id` → cross-customer write | same scoping; local details still kept | **FIXED** | U, M |
+| SEC-4 | MED | CS `GET /health/worker` (unauthenticated) returned `lastError` (regex-sanitised only) | public status no longer carries `lastError`/`lastSummary` | **FIXED** | U, C |
+| SEC-5 | MED | Inbound: an UNVERIFIED caller (spoken email/number) is still *identified*: their lead/owner are adopted onto the call (later tools, booking and the end-of-call note — with the caller's transcript — act on that lead), and the reply includes name, lead id, owner and `recommended_flow` (reveals whether a booking exists) | owner decision: withhold name/ids/flow from unverified callers and require verification before acting on an adopted lead — needs a coordinated Retell prompt change | **PROPOSED** | — |
+| SEC-6 | MED | No rate limiting anywhere (CS, Inbound, Watchdog); no server request/header timeouts; dashboard Basic auth has no lockout | per-IP limits on dashboard + bearer/ops APIs; set `requestTimeout`/`headersTimeout`; webhooks stay HMAC-gated | **PROPOSED** | — |
+| SEC-7 | LOW | Signed tool calls are replayable inside the 5-min window; non-deduped `add_call_note` duplicates on replay (now limited to the caller's own lead by SEC-3) | dedup note writes by `(call, signature)` | **PROPOSED** | — |
+| SEC-8 | LOW | Inbound DB TLS `rejectUnauthorized:false` — encrypts but does not authenticate the server | `sslmode=verify-full` with the provider CA | **PROPOSED** | — |
+| SEC-9 | LOW | CS Lead Trace page stores the bearer key in `localStorage` under CSP `script-src 'unsafe-inline'` (no injection sink found) | sessionStorage + nonce CSP | **PROPOSED** | — |
+| SEC-10 | LOW | Inbound `/health/ready` discloses which secrets are configured | report only up/down | **PROPOSED** | — |
+| DEP-1 | HIGH→LOW | Prod advisories: CS body-parser (DoS — **reachable**: webhook raw parsers inflate before the signature check), qs; Prisma-CLI chain (effect / deepmerge-ts / @prisma/config); zod `<4.6.6` (all three); nodemailer (watchdog) | body-parser 2.3.0→**2.4.0**, qs 6.16.0→**6.17.2**. **nodemailer 6.10.1→11.1.0 (2026-12-23)** — real-library delivery/timeout tests vs a local fake SMTP; audit no longer lists it. Prisma CLI chain: CLI-time only, needs Prisma major. zod: major (3→4); input bounded by 100–200 KB body limits | **FIXED** (reachable + nodemailer) / **DEFERRED** (zod, Prisma CLI) | U, PG, M |
+
+## Booking & business correctness
+
+| ID | Sev | Finding & evidence | Correction | Status | Verif. |
+|---|---|---|---|---|---|
+| BOOK-1 | HIGH | CS `book_consultation`: check-then-act, no lock, `appointment_records.leadId` not unique; an uncertain unreconciled result left no trace → **2 concurrent calls = 2 appointments** (reproduced) | per-lead `pg_try_advisory_xact_lock("BOOK", hashtext(leadId))` critical section (no migration) + `booking_uncertain` lifecycle marker blocks re-book for 24h | **FIXED** | U, PG (8 concurrent → 1; lock observed in `pg_locks`; released on error), M |
+| BOOK-2 | HIGH | Inbound booking claim not atomic + an uncertain failure stored as retryable `FAILED` while the agent was told "do not book again" → **5 concurrent = 5 appointments**; retry after timeout = 2nd appointment (reproduced) | atomic `claimBooking` CAS (NONE/FAILED→ATTEMPTED); uncertain stays ATTEMPTED + operator note in the inquiry | **FIXED** | U, PG (8 conn × 40 rounds → 1; e2e 8 workers → **1** POST), M |
+| BOOK-3 | HIGH | Inbound booking classifier treated `contract` (unreadable / appointment-less 2xx — likely booked) and unexpected throws as DEFINITE → retried → duplicate; 429 held as uncertain | aligned with the proven issue classifier | **FIXED** | U |
+| BOOK-4 | MED | A guest with an existing *trip* booking (`has_booking`, no consultation) can still book a consultation — only the advisory `recommended_flow` steers them | owner decision (may be legitimate: a second trip) | **PROPOSED** | — |
+| O1 | MED | In-call `submit_inquiry` used the DEFAULT client (10s × up to 4 attempts, Retry-After ≤60s) → up to 40s+ dead air on a live call | interactive client (8s, no retries); failures recovered by the FIX-3 sweep | **FIXED** | U, M |
+| B1 | MED | Inbound CRM/inquiry/issue sweeps on `setInterval` with no in-flight guard; inquiry redelivery has no claim → overlapping ticks could double-POST | `singleFlight` per sweep | **FIXED** | U |
+| E2E-1 | MED | No chained journey test; booking confirmation (consultant/time) never asserted; PH brand untested on issues / call record / note; escalation reply and end-of-call note content unasserted | `journeys.test.ts`: 4 strict chained journeys (HW + PH) | **FIXED** | U, M |
+
+## Monitoring
+
+| ID | Sev | Finding & evidence | Correction | Status | Verif. |
+|---|---|---|---|---|---|
+| MON-1 | HIGH | Production Watchdog has NO alert delivery channel (`email:false`) → every incident is a log line; nobody is paged | Code prerequisites **done 2026-12-23**: nodemailer 11, 30 s per-send deadline, `npm run alert:test` (one `[TEST]` email, **only** to `ALERT_TEST_EMAIL_TO`, dry-run by default). **B6 (fixed 2026-12-23):** the operational-recipient guard was bypassable with `Name <addr>` entries — now format-independent mailbox comparison, fail-closed on unreadable entries, no recipient addresses in logs; 114 regression tests incl. a real-command/fake-SMTP test (zero connections on refusal). Channel itself: owner phases A/B/C in [checklist](checklist-alert-channel.md) | **FIXED** (code) / **PROPOSED** (owner config + real receipt) | U, M |
+| MON-2 | HIGH | `/health/worker` reported only the disabled LeadWorker; the production caller-queue worker was invisible → heartbeat "intentionally disabled → OK" forever | reports the worker doing the calling (stopped/stalest wins); shared contract fixture | **FIXED** | U, C |
+| MON-3 | MED | malformed GB queue body ⇒ `ok:true, depth 0` (false "drained") | only `[...]` / `{leads:[...]}` is a read; else read failure (existing warn rule) | **FIXED** | U, M |
+| MON-4 | MED | monitor loop had no in-flight guard (**3 overlapping cycles** reproduced); SMTP defaults 2m/30s/10m; `/health` blind to a wedged loop | tick guard; SMTP 10s/10s/20s; `/health` 503 when stale (3 intervals) | **FIXED** | U |
+| MON-5 | MED | queue depth saturates at 20 (GB returns ≤20) while `QUEUE_CRIT`=20 | F5-c proposal | **PROPOSED** | — |
+| MON-6 | MED | heartbeat ignores `lastPollOk`/`consecutiveErrors` — a worker failing every cycle looks fresh | F5-c proposal | **PROPOSED** | — |
+| MON-7 | MED | any ok poll resets the debounce: a check alternating ok/critical never pages; no recovery hysteresis | F5-c proposal | **PROPOSED** | — |
+| MON-8 | MED | incident state in memory: a restart re-pages a persisting fault and never sends recovery for one that cleared meanwhile | persist open incidents (or accept + document) | **PROPOSED** | — |
+| MON-9 | MED | GB-queue read failure (e.g. revoked key) and a wrong `OPS_METRICS_KEY` stay warn / dashboard-only forever | F5-c proposal | **PROPOSED** | — |
+| MON-10 | LOW | a 4xx readiness response never pages | F5-c proposal | **PROPOSED** | — |
+| OPS-1 | MED | no Render `healthCheckPath` on any service (re-verified 2026-12-23) | CS `/health/ready`, Inbound `/health/ready`, Watchdog `/health`; Inbound readiness DB ping **bounded at 2 s** (was up to 10 s > Render's 5 s timeout) — done 2026-12-23 | **FIXED** (code) / **PROPOSED** (owner setting) | U, M, PROD-RO |
+| OPS-2 | LOW | no IaC (`render.yaml`); build/start commands only in the dashboard; Node engines floor-only (`>=20.11`) | add `render.yaml`, pin Node 22 | **PROPOSED** | — |
+
+## Database, distributed systems, pooling
+
+| ID | Sev | Finding & evidence | Correction | Status | Verif. |
+|---|---|---|---|---|---|
+| DB-1 | HIGH (if prod uses the pooled URL) | Inbound migration runner held a SESSION `pg_advisory_lock` across separate transactions → under PgBouncer transaction pooling the lock LEAKED (1 lock left, reproduced) → next boot hangs at startup | per-file transaction with `pg_advisory_xact_lock` + re-check under lock | **FIXED** | PG (transaction-pooling emulation; concurrent boots still exactly-once) |
+| DB-2 | MED | **Pooled vs direct — VERIFIED 2026-12-23 (metadata only): BOTH POOLED** (compute-local `pgbouncer` backends aligned with app activity; no remote-origin sessions; `sessions` counter flat/+1 while transactions flowed — see [evidence](latency-and-pooling-evidence.md#5-pooled-vs-direct-db-2-verified-from-metadata-only)). Remaining: CS Prisma datasource has **no `directUrl`**, so `prisma migrate deploy` with the prod URL would run through PgBouncer transaction mode (Prisma Migrate uses a session advisory lock) | Phase 3 has no CS migration (no impact now); for future migrations add `DIRECT_URL` + `directUrl` or run with the direct URL | **PROPOSED** (directUrl) | PROD-RO |
+| DB-3 | LOW | issue ledger, call events and transcripts are never purged | retention policy + purge job | **PROPOSED** | — |
+| DB-4 | LOW | `findFailedInquiries` (`inquiry_status='FAILED'`) and ledger review counts have no dedicated index | partial indexes when volume warrants | **DEFERRED** (tiny tables) | — |
+| PG18-1 | — | Production runs PostgreSQL **18.7**; earlier harness runs used 17.12 | both harnesses re-run on a disposable **PG 18.7**: Inbound 20/20 (incl. `0005`, DB-1 emulation), CS 7/7 (full 12-migration `prisma migrate deploy`) | **DONE** | PG |
+| OPS-3 | MED | Neon: **0 snapshots** in either project; point-in-time restore window only **24 h** (`history_retention_seconds: 86400`) | create `pre-phase3` branches before deploy; consider a longer history window or a snapshot schedule | **PROPOSED** | PROD-RO |
+| CFG-1 | LOW | Inbound Render var `GUIDED_BOOST_NEW_LEAD_ENABLED` is set but read nowhere in the code | remove from Render after deploy | **PROPOSED** | PROD-RO + code |
+| ROT-1 | MED | Both services verified Retell signatures against a single key; Retell signs only with the badge key → rotation had a 401 window (tool calls not retried) | **Dual-key verification implemented 2026-12-23** in CS + Inbound: `RETELL_API_KEY_PREVIOUS` + mandatory `RETELL_API_KEY_PREVIOUS_UNTIL` (≤ 14 days, expiry enforced per request, boot refuses invalid config, value-free logs, `keySlot` telemetry). 48 new tests; mutants (ignore previous / unfiltered previous / no expiry) killed in both repos | **FIXED** (code) / **PROPOSED** (owner rotation) | U, M |
+| HARN-1 | — | Real-PostgreSQL harness brought INTO both repos (`npm run test:pg`; embedded PG17 in an OS temp dir; guarded `PG_TEST_URL`) | Inbound 20 tests, CS 7 tests (incl. full `prisma migrate deploy` + double-dial index under 8-way concurrency) | **DONE** | PG |
+| PGB-1 | — | Real PgBouncer unavailable locally (no binary, no Docker) | DB-1 proven via a faithful transaction-pooling emulation on real PG; CI `deep.yml` runs the claims suite through a real PgBouncer | **NOT VERIFIED** (real pooler) | — |
+
+## Performance (measured)
+
+| ID | Sev | Finding & evidence | Correction | Status |
+|---|---|---|---|---|
+| PERF-1 | INFO | Inbound: ~85 DB transactions per call (every update/lifecycle re-reads the full record + timeline); pg pool (max 10) saturates at ~50 concurrent *compressed* calls (DB-only steps 14→330 ms p50); 0 errors, 0 lock waits up to 100 concurrent; ~50–75× headroom over 100 truly-concurrent live calls | trim per-call queries if volume grows | **DEFERRED** (measured; not a bottleneck) |
+| PERF-2 | MED | `call_analyzed` awaits two sequential CRM writes (10s client timeout each): at 2s CRM latency the webhook takes 4.0–4.7s; a slower CRM can exceed Retell's 10s webhook timeout → Retell retries (claims keep it correct) | acknowledge first, deliver async (sweep backstop) | **PROPOSED** |
+| PERF-4 | MED | **Cross-region placement**: CS service in Singapore ↔ CS DB in us-east-2; Inbound service in Oregon ↔ Inbound DB in ap-southeast-1. **Measured 2026-12-23:** CS `/ops/*` 0.65–3.1 s in prod vs 3–6 ms DB time locally; no-DB route 0–1 ms → >99 % DB round trips (~260–290 ms each). Inbound tool calls make **6–16 DB round trips** (measured) → projected 1–4 s per live-call tool request | Per-request `dbQueries`/`dbMs` instrumentation added (real-PG proven, incl. pool contention); co-location options A–D in [evidence](latency-and-pooling-evidence.md) | **FIXED** (instrumentation) / **PROPOSED** (placement) |
+| PERF-3 | INFO | CS historical metrics: 32 ms @10k, 162 ms @100k, **623 ms @500k leads** (1.5M calls, 3M events); index-only scans; polled once/60s | rollups only past millions of leads | **DEFERRED** |
+
+## Architecture (evidence-based simplification candidates — none removed)
+
+| ID | Sev | Finding | Recommendation | Status |
+|---|---|---|---|---|
+| ARCH-1 | MED | Five separate Guided Boost HTTP transports (CS: LeadApi, CallerQueue, CallerStatus, Calendar; Inbound: GuidedBoostClient) each re-implement retry/backoff/`parseRetryAfter`/error kinds (`rate_limited` vs `rate_limit`); the CS calendar GET retry ignores Retry-After; write identity headers differ | one shared, tested transport per repo | **PROPOSED** |
+| ARCH-2 | LOW | Duplicates: `constantTimeEqual` ×3 (CS); LeadWorker/CallerQueueWorker near-identical loops; signature-verify+parse copied in two inbound services; interactive client factory ×3 (inbound) | extract shared helpers | **PROPOSED** |
+| ARCH-3 | LOW | Proven-unreferenced code (whole-repo search): CS `requireRetellApiKey`, `phoneVerdictSchema`, `formAnswerSchema`, `DEFAULT_LEAD_SOURCE`/`isPollSource`/`parseLeadSource`, `markCallNoteSkipped`, `findCallsWithUndeliveredNotes`; Inbound `requireRetellWebhookKey`, `requireGuidedBoostApiKey`, `poolCreated`, `AppError.conflict/serviceUnavailable`, `count()`; unread Inbound env vars `RETELL_API_BASE_URL/AGENT_ID/INBOUND_NUMBER/TIMEOUT_MS`; ignored tool args (`update_call_outcome.lead_id`, `submit_inquiry.booking_failed`, `get_available_slots.from/to`) | remove in one dedicated, reviewed cleanup change | **PROPOSED** (low value; kept out of the safety fixes) |
+
+## Test quality & CI
+
+| ID | Sev | Finding | Status |
+|---|---|---|---|
+| TEST-1 | LOW | CS unit-test default `DATABASE_URL` is `localhost:5432`, where a developer's real PostgreSQL listens (here `postgresql-x64-18`) | **PROPOSED** |
+| TEST-2 | MED | Existing inbound tests use conditional assertions (`if (result.status==='ok') expect(...)`) that can pass vacuously | **PROPOSED** (all new tests are strict) |
+| CI-1 | — | PR + nightly workflows authored for both repos; every `ci.yml` job replayed step-for-step on the final staged trees in a scrubbed environment (no `.env`, no inherited vars, `CI=true`): all green after TEST-3/3b; 856 relative imports checked for exact filename case (Linux) — 0 mismatches | **NOT VERIFIED** on GitHub's Linux runners (never pushed); simulated on Windows only |
+| TEST-3 | MED | `tests/leadReevaluation.test.ts`: two early-exit tests called `reevaluateNeedsReviewLead()` with NO deps, so the service eagerly built a REAL `LeadApiClient` from the process env (`deps.client ?? new LeadApiClient({}, config)`, `leadReevaluation.service.ts:105`) → `requireLeadApiKey` threw without `LEAD_API_KEY_CALLER`. Locally they passed only because the untracked `.env` supplied the developer's real key (a real client was constructed, though never used). 2 failures in any clean checkout / CI | **Test-only fix (2026-12-23):** both tests now inject the same fake client and an explicit `parseEnv({...})` test config as the other 7 cases, and additionally assert the Lead API (`getLead`/`getPerson`) is never contacted on these paths (stronger, not weaker). No production code, no credential. Evidence: control — old file in a clean export fails 2/9 with `LEAD_API_KEY_CALLER is not configured`; fixed file 9/9 with `.env` absent (clean export, and working tree with `DOTENV_CONFIG_PATH` → nonexistent) and 9/9 with `.env` present; full CS suite 1064/1064 with `.env` absent. Shipped as its own test-only commit **T** (first; pushed with W) so every stage is green | **FIXED** | U |
+| TEST-3b | MED | Found while confirming CI: the `callscheduler` CI job's `npx prisma validate` needs `env("DATABASE_URL")` → `P1012 Environment variable not found` with no `.env` (passed locally only via `.env`) → the GitHub job would have failed | CI-only fix: that step gets a dummy, non-secret, unreachable `DATABASE_URL` (`postgresql://ci:ci@127.0.0.1:1/prisma_validate_only`); proven that `validate` parses only (exit 0 against port 1, where nothing listens). Ships in commit D | **FIXED** | U |
+
+## Deployment risks (DR-1…DR-8)
+
+> Found in the final release-readiness review on 2026-12-23. None needs a code change. Each has a documented
+> mitigation and is accepted (or not) under decision **A15** in the [deployment plan](deployment-and-rollback-plan.md).
+> Evidence comes from read-only production checks unless stated otherwise.
+
+| ID | Sev | Risk | Evidence | Impact if it happens | Mitigation / where documented | Status |
+|---|---|---|---|---|---|---|
+| DR-1 | HIGH (Stage 3 only) | **Shared migration advisory-lock hang.** The live Inbound runner takes a **session** advisory lock on key `727413`, which can leak through Neon's pooler (DB-1). The new runner takes `pg_advisory_xact_lock(727413)` on the same key, with **no timeout** | Same key in both runners (`migrate.ts` at `HEAD` and in the working tree). Production `pg_locks`: 0 advisory locks at 2026-12-23 | The new Inbound boot waits indefinitely and Stage 3 never goes live. Render keeps the old instance serving, so there is no outage, but the deploy stalls | **G3-L** immediately before Stage 3 must show `0 / 0` ([G3 checklist](checklist-g3-production-data.md)). Re-check before any roll-forward that follows an Inbound rollback (the old runner boots again) | OPEN — mitigated by gate |
+| DR-2 | MED (monitoring only) | **Guided Boost queue response shape unverified.** The new Watchdog (MON-3) accepts only `{leads:[…]}` or a bare array. Inbound's API notes describe `GET /api/caller/queue` as the "next offered queue lead (or empty)", which could be a single `{lead: …}` | CallScheduler's parser is tolerant (`leads`/`queue`/`data`/`items`/`results`/`lead`), so its successes do not prove the shape. The old Watchdog returned "empty, ok" for unknown bodies | After Stage 1, `gb_queue` fails every cycle with `unrecognised queue response shape`: a false monitoring incident (alerts are log-only; no customer impact) | **G4** requires `gb_queue:ok` and no new incidents for 15 min, otherwise Dashboard-rollback the Watchdog. Optional pre-check: the owner inspects one real response from that endpoint | OPEN — mitigated by gate |
+| DR-3 | LOW | **Three orphaned CallScheduler call records** (no Retell id, unresolved status, older than the stuck threshold) | G3-7 = **3** on 2026-12-23 | After Stage 2 the new orphan counter logs a **WARN on every reconciliation cycle** (log noise). **No writes**: `LEAD_ORPHAN_REAP_ENABLED` is unset and defaults to false | Expected; G3-7 records the baseline. A later owner decision: review those 3 leads, or approve reaping. The stuck threshold `LEAD_STUCK_CALLING_MS` = **1 800 000 ms (30 min)**, verified from the production startup log (`stuckCallingMs`), so it matches G3-7's 30-minute window | ACCEPTED (informational) |
+| DR-4 | HIGH (after config changes) | **A Render rollback restores the target deploy's environment variables.** Rolling back after the Retell rotation restores the **old or revoked** key. Rolling back after the alert setup silently removes SMTP | Render rollback docs (checked 2026-12-23): environment variables, health-check path, start command and build artifact all match the target deploy | After the rotation: every webhook/tool call **401**s and CallScheduler's outbound Retell auth fails. After the alert setup: alerting quietly returns to log-only | Plan §8a: safe-target table by phase. Use **Deploy a specific commit** (current config) whenever variables have changed. Confirm `retellKeyRotation` / `"email"` after any rollback | OPEN — mitigated by procedure |
+| DR-5 | MED | **API rollback does not disable auto-deploy** (Dashboard rollback does). A later push to `master` re-deploys the bad code. The same applies to "deploy a specific commit" (Dashboard disables auto-deploy, API does not) | Render rollback and deploy docs (2026-12-23). CallScheduler auto-deploys every master commit (deploy history) | A stray push silently undoes a rollback | Plan §8a: prefer **Dashboard** rollback. After an API rollback, set `autoDeploy: no` (needs approval). After a Dashboard rollback, re-enable auto-deploy deliberately | OPEN — mitigated by procedure |
+| DR-6 | HIGH (staging) | **The booking test scenario notifies a real consultant.** `book_consultation` / team booking assigns a consultant server-side (owner-first or rotation) and creates a **real appointment** with calendar/email notifications | Guided Boost `POST /api/crm/appointments/team`: the assignment is decided by Guided Boost, not by us (PROJECT_CONTEXT). Cancelling afterwards does not retract a notification already sent | A real consultant receives an invitation or reminder for a fake booking | **Excluded** (Inbound S7, staging S11) until Guided Boost provides a test consultant/calendar and the owner confirms in writing that bookings for the test lead go only there ([staging checklist](checklist-staging-verification.md)) | OPEN — scenarios excluded |
+| DR-7 | HIGH (staging) | **New-lead test scenarios may assign to and notify real sales staff.** A new enquiry creates a **new Guided Boost lead** under the real HW/PH brands, and Guided Boost's assignment and automation rules may notify a real salesperson or trigger guest emails | The staged plan routes only the **existing** test guest's owner to an internal inbox. Nothing controls the assignment of a **new** lead | A real salesperson is notified, or works a fake lead; real automations fire | **Excluded** (Inbound S6, staging S9) until a test brand or an assignment rule routes test-identity leads to an internal owner with automations off, confirmed in writing by the Guided Boost owner | OPEN — scenarios excluded |
+| DR-8 | MED | **The new CRM-writing background jobs have no separate off switch.** Inquiry re-submit and issue redelivery run under the existing `CRM_DELIVERY_SWEEP_ENABLED` (default true; not set on Render) | `server.ts` `startCrmDeliverySweep()` starts all three jobs behind that one flag | To stop the new jobs in an emergency, you must set `CRM_DELIVERY_SWEEP_ENABLED=false`, which **also stops the existing CRM-note/call-record recovery job** (a production setting change, so it needs approval, and it redeploys) | Today all three jobs select **0** rows (G3-1, G3-2, G3-5). G3 re-runs before Stage 3. Separate switches are a future code change (not in this release) | ACCEPTED (documented limitation) |
+
