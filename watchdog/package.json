@@ -23,7 +23,7 @@
   },
   "dependencies": {
     "pino": "^9.6.0",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "optionalDependencies": {
     "nodemailer": "^11.1.0"

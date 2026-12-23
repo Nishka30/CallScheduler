@@ -25,7 +25,7 @@ export const BOOK_FUNCTION = 'book_consultation';
 const callRefSchema = z
   .object({
     call_id: z.string().min(1),
-    metadata: z.record(z.unknown()).nullish(),
+    metadata: z.record(z.string(), z.unknown()).nullish(),
   })
   .passthrough();
 
@@ -34,8 +34,8 @@ export const retellFunctionRequestSchema = z
     call: callRefSchema,
     name: z.string().min(1).nullish(),
     /** Retell may send parsed args as an object, or a raw JSON string. */
-    args: z.record(z.unknown()).nullish(),
-    arguments: z.union([z.string(), z.record(z.unknown())]).nullish(),
+    args: z.record(z.string(), z.unknown()).nullish(),
+    arguments: z.union([z.string(), z.record(z.string(), z.unknown())]).nullish(),
   })
   .passthrough();
 

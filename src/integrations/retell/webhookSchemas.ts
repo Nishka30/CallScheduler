@@ -27,7 +27,7 @@ const callAnalysisSchema = z
     call_summary: z.string().nullish(),
     in_voicemail: z.boolean().nullish(),
     user_sentiment: z.string().nullish(),
-    custom_analysis_data: z.record(z.unknown()).nullish(),
+    custom_analysis_data: z.record(z.string(), z.unknown()).nullish(),
   })
   .passthrough();
 
@@ -56,8 +56,8 @@ const callObjectSchema = z
     agent_id: z.string().nullish(),
     agent_version: z.number().int().nullish(),
     /** Non-PII diagnostics; captured into providerMetadata. */
-    call_cost: z.record(z.unknown()).nullish(),
-    latency: z.record(z.unknown()).nullish(),
+    call_cost: z.record(z.string(), z.unknown()).nullish(),
+    latency: z.record(z.string(), z.unknown()).nullish(),
   })
   .passthrough();
 

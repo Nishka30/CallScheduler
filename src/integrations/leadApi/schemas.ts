@@ -86,7 +86,7 @@ export type LeadListRow = z.infer<typeof leadListRowSchema>;
  * exact set is not enumerated in the documentation. Typed as an open record so
  * values can be read by confirmed name without asserting the whole shape.
  */
-export const leadColumnsSchema = z.record(z.unknown());
+export const leadColumnsSchema = z.record(z.string(), z.unknown());
 
 /**
  * CONFIRMED shape of the `phone` validation verdict.
@@ -137,13 +137,13 @@ export const leadDetailSchema = z
   .object({
     captured: leadColumnsSchema.nullish(),
     current: leadColumnsSchema.nullish(),
-    overrides: z.record(z.unknown()).nullish(),
+    overrides: z.record(z.string(), z.unknown()).nullish(),
     personKey: z.string().min(1).nullish(),
     answers: z.array(z.unknown()).nullish(),
-    phone: z.unknown(),
-    emailVerification: z.unknown(),
+    phone: z.unknown().optional(),
+    emailVerification: z.unknown().optional(),
     conversions: z.array(z.unknown()).nullish(),
-    registeredValue: z.unknown(),
+    registeredValue: z.unknown().optional(),
     notes: z.array(z.unknown()).nullish(),
     edits: z.array(z.unknown()).nullish(),
     deliveries: z.array(z.unknown()).nullish(),
@@ -190,7 +190,7 @@ export type PersonAppointment = z.infer<typeof personAppointmentSchema>;
 
 export const personHistorySchema = z
   .object({
-    profile: z.record(z.unknown()).nullish(),
+    profile: z.record(z.string(), z.unknown()).nullish(),
     leads: z.array(z.unknown()).nullish(),
     bookings: z.array(z.unknown()).nullish(),
     /** Team bookings for this person; the read-only booking-reconciliation surface. */

@@ -81,7 +81,7 @@ const envSchema = z.object({
    * cross-origin access headers", which is the secure default. "*" is rejected.
    */
   CORS_ALLOWED_ORIGINS: commaList
-    .default('')
+    .prefault('')
     .refine(
       (origins) => !origins.includes('*'),
       'CORS_ALLOWED_ORIGINS must not contain "*". List explicit origins instead.',
@@ -163,7 +163,7 @@ const envSchema = z.object({
    * would be inventing a business rule rather than applying a documented one.
    * Configurable so a confirmed addition is a config change, not a code change.
    */
-  LEAD_BLOCKED_STATUSES: commaList.default('Unsubscribe,Closed,Post Trip'),
+  LEAD_BLOCKED_STATUSES: commaList.prefault('Unsubscribe,Closed,Post Trip'),
 
   // -------------------------------------------------------------------------
   // Calendar / booking (Oct 20 brief).
