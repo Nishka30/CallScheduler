@@ -12,24 +12,25 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
+    "alert:test": "node dist/sendTestEmail.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check": "npm run typecheck && npm run lint && npm run test && npm run build"
+    "check": "npm run typecheck && npm run lint && npm run test && npm run build",
+    "verify": "npm run typecheck && npm run lint && npm run build && npm test"
   },
   "dependencies": {
     "pino": "^9.6.0",
     "zod": "^3.24.2"
   },
   "optionalDependencies": {
-    "nodemailer": "^6.9.16"
+    "nodemailer": "^11.1.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.23.0",
     "@types/node": "^22.13.14",
-    "@types/nodemailer": "^6.4.17",
     "eslint": "^9.23.0",
     "pino-pretty": "^13.0.0",
     "tsx": "^4.19.3",

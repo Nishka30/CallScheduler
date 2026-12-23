@@ -336,7 +336,7 @@ const QUEUE_METRIC_GUIDE: MetricExplainer[] = [
     label: 'Stuck calling',
     meaning: 'Calls that have stayed in the calling state longer than expected without a final outcome being received.',
     matters: 'These may have lost their result and need reconciliation or investigation.',
-    high: 'Any persistent value is worth investigating — a call outcome may have been missed. The monitor treats stuck calls as critical.',
+    high: 'Any persistent value is worth investigating — a call outcome may have been missed. This metric is surfaced here for investigation; it is not on its own a paging signal (the overall status is driven by the health, queue-drain and worker-heartbeat checks).',
   },
   {
     label: 'Reports pending',

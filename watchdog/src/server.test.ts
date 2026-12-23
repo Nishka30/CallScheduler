@@ -10,7 +10,7 @@ const NOW = Date.parse('2026-12-17T12:00:00Z');
 function healthySnapshot(): DashboardSnapshot {
   return {
     generatedAt: NOW,
-    health: { status: 'HEALTHY', lastLoopAt: NOW, lastLoopOk: true, openIncidents: 0, checkIntervalMs: 60_000 },
+    health: { status: 'HEALTHY', lastLoopAt: NOW, lastLoopOk: true, openIncidents: 0, checkIntervalMs: 60_000, stale: false },
     report: {
       at: NOW,
       status: 'HEALTHY',
@@ -52,6 +52,16 @@ describe('watchdog HTTP server', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { lastLoopOk: boolean };
     expect(body.lastLoopOk).toBe(true);
+  });
+
+  it('returns 503 on /health when the loop is stale (wedged monitor) — MON-4', async () => {
+    const env = { ...loadEnv(BASE_ENV), WATCHDOG_PORT: 0 };
+    const snap = healthySnapshot();
+    snap.health = { ...snap.health, stale: true };
+    server = startHealthServer(stubView(snap), env, silentLogger);
+    const { port } = server.address() as AddressInfo;
+    const res = await fetch(`http://127.0.0.1:${String(port)}/health`);
+    expect(res.status).toBe(503);
   });
 
   it('returns 404 for the dashboard routes when no credentials are configured', async () => {

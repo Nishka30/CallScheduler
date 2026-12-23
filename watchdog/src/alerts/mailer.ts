@@ -34,12 +34,37 @@ export class LogMailer implements Mailer {
   }
 }
 
+/**
+ * Bounded SMTP timing (MON-4). nodemailer's own defaults are 2 min connect, 30 s
+ * greeting and 10 min socket idle, so an unresponsive SMTP server could otherwise
+ * stall a 60 s monitoring cycle for 10+ minutes while /health still reported OK.
+ * `sendDeadlineMs` is a hard upper bound on one whole send (AbortSignal, nodemailer
+ * >= 11): a cancelled send is reported as a failure (the dispatcher re-alerts next
+ * cycle), and because cancellation does not prove the server did not accept the
+ * message, a rare DUPLICATE alert is possible — never a silently lost one.
+ */
+export interface SmtpTimeouts {
+  connectionTimeoutMs: number;
+  greetingTimeoutMs: number;
+  socketTimeoutMs: number;
+  sendDeadlineMs: number;
+}
+
+export const DEFAULT_SMTP_TIMEOUTS: Readonly<SmtpTimeouts> = Object.freeze({
+  connectionTimeoutMs: 10_000,
+  greetingTimeoutMs: 10_000,
+  socketTimeoutMs: 20_000,
+  sendDeadlineMs: 30_000,
+});
+
 export interface SmtpConfig {
   host: string;
   port: number;
   secure: boolean;
   user?: string;
   password?: string;
+  /** Tests only: shrink the bounds. Production always uses DEFAULT_SMTP_TIMEOUTS. */
+  timeouts?: SmtpTimeouts;
 }
 
 /**
@@ -56,20 +81,33 @@ export class SmtpMailer implements Mailer {
 
   async send(email: AlertEmail): Promise<void> {
     const { createTransport } = await import('nodemailer');
+    const t = this.cfg.timeouts ?? DEFAULT_SMTP_TIMEOUTS;
     const transport = createTransport({
       host: this.cfg.host,
       port: this.cfg.port,
       secure: this.cfg.secure,
+      connectionTimeout: t.connectionTimeoutMs,
+      greetingTimeout: t.greetingTimeoutMs,
+      socketTimeout: t.socketTimeoutMs,
       ...(this.cfg.user && this.cfg.password
         ? { auth: { user: this.cfg.user, pass: this.cfg.password } }
         : {}),
     });
-    await transport.sendMail({
-      to: email.to,
-      from: email.from,
-      subject: email.subject,
-      text: email.text,
-    });
-    this.logger.info({ to: email.to, subject: email.subject }, 'alert email sent');
+    try {
+      await transport.sendMail({
+        to: email.to,
+        from: email.from,
+        subject: email.subject,
+        text: email.text,
+        signal: AbortSignal.timeout(t.sendDeadlineMs),
+      });
+    } finally {
+      transport.close();
+    }
+    // Recipient COUNT only: addresses are configuration, not log data.
+    this.logger.info(
+      { recipientCount: email.to.split(',').filter((a) => a.trim() !== '').length, subject: email.subject },
+      'alert email sent',
+    );
   }
 }

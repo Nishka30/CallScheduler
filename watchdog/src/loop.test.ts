@@ -184,3 +184,50 @@ describe('Watchdog — integration', () => {
     expect(mailer.sent.some((e) => /report/i.test(e.subject))).toBe(true);
   });
 });
+
+describe('Watchdog — MON-4 monitor robustness', () => {
+  it('a cycle still running when the next tick fires is NOT overlapped (no concurrent cycles)', async () => {
+    let release!: () => void;
+    let inFlightFetches = 0;
+    let maxConcurrentCycles = 0;
+    let cycles = 0;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const fetchImpl = (async (url: string) => {
+      if (url.includes('scheduler.example/health/ready')) {
+        cycles += 1;
+        inFlightFetches += 1;
+        maxConcurrentCycles = Math.max(maxConcurrentCycles, inFlightFetches);
+        await gate; // the first cycle hangs (e.g. a slow probe / SMTP send)
+        inFlightFetches -= 1;
+      }
+      return router(healthyRoutes(), [])(url, undefined);
+    }) as unknown as FetchImpl;
+    const wd = new Watchdog({ env: baseEnv(), mailer: new FakeMailer(), fetchImpl, clock });
+
+    const first = wd.tick();
+    const second = wd.tick(); // fires while the first is still in flight
+    const third = wd.tick();
+    release();
+    await Promise.all([first, second, third]);
+
+    expect(maxConcurrentCycles).toBe(1);
+    expect(cycles).toBe(1); // overlapping ticks were skipped, not queued
+  });
+
+  it('own /health turns unhealthy when the loop stops completing (stale lastLoopAt)', async () => {
+    let now = T;
+    const wd = new Watchdog({
+      env: baseEnv(),
+      mailer: new FakeMailer(),
+      fetchImpl: router(healthyRoutes(), []),
+      clock: () => now,
+    });
+    await wd.tick();
+    expect(wd.health().stale).toBe(false);
+
+    now = T + 3 * 60_000 + 1; // > 3 check intervals without a completed cycle
+    expect(wd.health().stale).toBe(true);
+  });
+});

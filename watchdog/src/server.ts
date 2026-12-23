@@ -62,7 +62,8 @@ export function startHealthServer(view: WatchdogView, env: Env, logger: Logger):
 
     if (method === 'GET' && (url === '/health' || url === '/')) {
       const health = view.health();
-      const healthy = health.lastLoopAt !== null && health.lastLoopOk;
+      // A wedged loop (no completed cycle for several intervals) is unhealthy (MON-4).
+      const healthy = health.lastLoopAt !== null && health.lastLoopOk && !health.stale;
       sendJson(res, healthy ? 200 : 503, health);
       return;
     }

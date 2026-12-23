@@ -38,7 +38,16 @@ export interface WatchdogHealth {
   lastLoopOk: boolean;
   openIncidents: number;
   checkIntervalMs: number;
+  /**
+   * True when the loop has completed before but not within the last
+   * {@link STALE_LOOP_INTERVALS} check intervals — i.e. the monitor itself is wedged
+   * (a hung probe or alert send). `/health` reports 503 when stale (Phase 3 MON-4).
+   */
+  stale: boolean;
 }
+
+/** How many check intervals without a completed cycle make the monitor "stale". */
+export const STALE_LOOP_INTERVALS = 3;
 
 /**
  * The most recent complete monitoring state, served to the operations dashboard
@@ -75,6 +84,8 @@ export class Watchdog {
   private readonly dispatcher: AlertDispatcher;
 
   private timer: NodeJS.Timeout | undefined;
+  /** A cycle is running; overlapping ticks are skipped, never run concurrently (MON-4). */
+  private inFlight = false;
   private lastLoopAt: number | null = null;
   private lastLoopOk = false;
   private lastStatus: OverallStatus = 'HEALTHY';
@@ -195,6 +206,14 @@ export class Watchdog {
 
   /** One scheduled tick: run the cycle, then ping the dead-man's switch iff it completed. */
   async tick(): Promise<void> {
+    // Never run two cycles at once: they share the incident tracker, so an overlap
+    // could open/escalate the same incident twice. A wedged cycle instead shows up as a
+    // stale loop (/health 503) and an un-pinged dead-man's switch.
+    if (this.inFlight) {
+      this.logger.warn('previous watchdog cycle still running; skipping this tick');
+      return;
+    }
+    this.inFlight = true;
     try {
       await this.runOnce();
       this.lastLoopAt = this.clock();
@@ -207,6 +226,8 @@ export class Watchdog {
         { err: error instanceof Error ? error.message : 'unknown' },
         'watchdog cycle failed (dead-mans switch NOT pinged)',
       );
+    } finally {
+      this.inFlight = false;
     }
   }
 
@@ -231,6 +252,9 @@ export class Watchdog {
       lastLoopOk: this.lastLoopOk,
       openIncidents: this.openIncidents.length,
       checkIntervalMs: this.env.CHECK_INTERVAL_MS,
+      stale:
+        this.lastLoopAt !== null &&
+        this.clock() - this.lastLoopAt > STALE_LOOP_INTERVALS * this.env.CHECK_INTERVAL_MS,
     };
   }
 

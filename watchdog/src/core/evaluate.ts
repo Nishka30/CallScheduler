@@ -138,13 +138,27 @@ function healthOutcome(
       },
     };
   }
+  // A failed readiness probe is CRITICAL when the service is unreachable (no response:
+  // connection refused / timeout / DNS) OR returns a 5xx — in both cases the service is
+  // not serving. Previously a hard-down (no status) was only `warn`, i.e. *less* severe
+  // than a 503, so a completely-down service never paged (warn is non-paging unless
+  // ALERT_ON_WARN). That is backwards; a hard-down is at least as serious as a 5xx.
+  // Flapping is still prevented by the incident tracker's consecutive-failure debounce:
+  // a single transient blip is held at `warn` and only a SUSTAINED failure escalates to
+  // a paging critical. A non-5xx response (e.g. 4xx — a probe misconfiguration or auth
+  // issue, not a down service) stays `warn` for investigation without paging.
+  const unreachable = probe.status === undefined;
   const isServerError = typeof probe.status === 'number' && probe.status >= 500;
+  const severity: Severity = unreachable || isServerError ? 'critical' : 'warn';
+  let reason: string;
+  if (unreachable) reason = `${label} is unreachable: ${probe.error ?? 'no response'}`;
+  else if (isServerError) {
+    reason = `${label} health probe returned a server error (${String(probe.status)})`;
+  } else reason = `${label} health probe failed: ${probe.error ?? `status ${String(probe.status)}`}`;
   return {
     key,
-    severity: isServerError ? 'critical' : 'warn',
-    reason: isServerError
-      ? `${label} health probe returned a server error (${String(probe.status)})`
-      : `${label} health probe failed: ${probe.error ?? 'unreachable'}`,
+    severity,
+    reason,
     evidence: {
       ...(probe.status !== undefined ? { status: probe.status } : {}),
       ...(probe.error !== undefined ? { error: probe.error } : {}),

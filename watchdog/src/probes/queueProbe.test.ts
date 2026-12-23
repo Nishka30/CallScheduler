@@ -35,6 +35,20 @@ describe('probeQueue', () => {
     expect(signal).toMatchObject({ ok: true, depth: 0, oldestOfferAgeMs: 0, pastDeadlineCount: 0 });
   });
 
+  // Phase 3 MON-3: a 200 whose body is NOT the queue contract must never read as an
+  // empty, healthy queue — that would report "drained" exactly when the integration broke.
+  it.each([
+    ['an error object served with 200', { error: 'internal' }],
+    ['an empty object', {}],
+    ['leads: null', { now: NOW, leads: null }],
+    ['a renamed field', { now: NOW, data: [{ offered_at: '2026-12-17T11:00:00Z' }] }],
+    ['a string body', 'OK'],
+  ])('a 200 with %s is a read FAILURE, not an empty queue', async (_label, body) => {
+    const signal = await probeQueue('https://gb.example', 'key', { fetchImpl: jsonFetch(200, body), timeoutMs: 1000 }, clock);
+    expect(signal.ok).toBe(false);
+    expect(signal.depth).toBeUndefined();
+  });
+
   it('accepts a bare-array payload shape', async () => {
     const body = [{ id: 'a', offered_at: '2026-12-17T11:30:00Z', call_before: '2026-12-17T13:00:00Z' }];
     const signal = await probeQueue('https://gb.example', 'key', { fetchImpl: jsonFetch(200, body), timeoutMs: 1000 }, clock);

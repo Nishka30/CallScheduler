@@ -1,0 +1,46 @@
+{
+  "$comment": "Contract: CallScheduler GET /health/worker → Watchdog probeWorkerHeartbeat. Both sides test against this file (CallScheduler tests/contracts.test.ts, watchdog src/probes/workerHeartbeatProbe.test.ts). Production mode: lead worker disabled, caller-queue worker active.",
+  "running": {
+    "worker": "caller_queue",
+    "enabled": true,
+    "running": true,
+    "polling": false,
+    "startedAt": "2026-12-23T10:00:00.000Z",
+    "lastPollStartedAt": "2026-12-23T10:05:00.000Z",
+    "lastPollFinishedAt": "2026-12-23T10:05:01.000Z",
+    "lastPollOk": true,
+    "consecutiveErrors": 0,
+    "cyclesCompleted": 10,
+    "intervalMs": 30000,
+    "workers": {
+      "lead": { "enabled": false, "running": false },
+      "caller_queue": { "enabled": true, "running": true }
+    }
+  },
+  "stopped": {
+    "worker": "caller_queue",
+    "enabled": true,
+    "running": false,
+    "polling": false,
+    "consecutiveErrors": 0,
+    "cyclesCompleted": 0,
+    "intervalMs": 30000,
+    "workers": {
+      "lead": { "enabled": false, "running": false },
+      "caller_queue": { "enabled": true, "running": false }
+    }
+  },
+  "disabled": {
+    "worker": "none",
+    "enabled": false,
+    "running": false,
+    "polling": false,
+    "consecutiveErrors": 0,
+    "cyclesCompleted": 0,
+    "intervalMs": 60000,
+    "workers": {
+      "lead": { "enabled": false, "running": false },
+      "caller_queue": { "enabled": false, "running": false }
+    }
+  }
+}

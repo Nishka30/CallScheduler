@@ -34,14 +34,22 @@ describe('evaluate — health probes', () => {
     expect(sev(evaluate(s, T), 'callscheduler_health')).toBe('ok');
   });
 
-  it('warn when unreachable (no status)', () => {
+  it('critical when unreachable / hard-down (no status) — a down service must page (debounced)', () => {
+    // Regression for F5: a hard-down was previously only `warn` (non-paging), i.e. less
+    // severe than a 5xx. An unreachable readiness probe is now critical; the incident
+    // tracker's consecutive-failure debounce still holds a single blip at warn.
     const s: Signals = { at: 0, callScheduler: { ok: false, error: 'timed out' } };
-    expect(sev(evaluate(s, T), 'callscheduler_health')).toBe('warn');
+    expect(sev(evaluate(s, T), 'callscheduler_health')).toBe('critical');
   });
 
   it('critical on a 5xx', () => {
     const s: Signals = { at: 0, callScheduler: { ok: false, status: 503 } };
     expect(sev(evaluate(s, T), 'callscheduler_health')).toBe('critical');
+  });
+
+  it('warn on a non-5xx status (e.g. 404) — a probe misconfig, not a down service', () => {
+    const s: Signals = { at: 0, callScheduler: { ok: false, status: 404 } };
+    expect(sev(evaluate(s, T), 'callscheduler_health')).toBe('warn');
   });
 
   it('omits the inbound check when not configured', () => {

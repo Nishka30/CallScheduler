@@ -50,6 +50,7 @@ function snapshot(opts: {
       lastLoopOk: opts.lastLoopOk ?? true,
       openIncidents: opts.incidents?.length ?? 0,
       checkIntervalMs: INTERVAL,
+      stale: false,
     },
     report: opts.noReport
       ? null

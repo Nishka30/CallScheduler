@@ -32,14 +32,19 @@ const queueResponse = z
   })
   .passthrough();
 
-/** Pulls the offers array from the confirmed `{leads}` shape or a bare array. */
-function extractLeads(body: unknown): z.infer<typeof queueItem>[] {
+/**
+ * Pulls the offers array from the confirmed `{leads: [...]}` shape or a bare array.
+ * Returns `null` for ANY other body (Phase 3 MON-3): an error object served with a 200,
+ * a renamed field, `leads: null` or a non-JSON body is a broken read, never an empty
+ * queue — otherwise the monitor reports "drained" exactly when the integration breaks.
+ */
+function extractLeads(body: unknown): z.infer<typeof queueItem>[] | null {
   if (Array.isArray(body)) {
     return body.map((x) => queueItem.safeParse(x)).flatMap((r) => (r.success ? [r.data] : []));
   }
   const parsed = queueResponse.safeParse(body);
-  if (parsed.success && parsed.data.leads) return parsed.data.leads;
-  return [];
+  if (parsed.success && Array.isArray(parsed.data.leads)) return parsed.data.leads;
+  return null;
 }
 
 function serverNow(body: unknown, fallback: number): number {
@@ -71,6 +76,9 @@ export async function probeQueue(
   }
 
   const leads = extractLeads(out.body);
+  if (leads === null) {
+    return { ok: false, error: 'unrecognised queue response shape' };
+  }
   const now = serverNow(out.body, clock());
 
   let oldestOfferAgeMs = 0;

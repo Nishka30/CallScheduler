@@ -71,6 +71,11 @@ export const envSchema = z.object({
   ALERT_ON_WARN: bool(false),
   ALERT_EMAIL_TO: optionalString,
   ALERT_EMAIL_FROM: optionalString,
+  /**
+   * The ONE explicitly approved recipient for `npm run alert:test` (a channel
+   * test). Never used by the monitoring loop; must not be an operational recipient.
+   */
+  ALERT_TEST_EMAIL_TO: optionalString,
   SMTP_HOST: optionalString,
   SMTP_PORT: z.coerce.number().int().min(1).max(65_535).default(587),
   SMTP_SECURE: bool(false),
