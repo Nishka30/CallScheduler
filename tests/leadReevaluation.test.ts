@@ -75,22 +75,33 @@ function baseDetail(overrides: Record<string, unknown> = {}): Partial<LeadDetail
 }
 
 describe('reevaluateNeedsReviewLead', () => {
+  // TEST-3: these early-exit cases used to call the service with NO deps, so it built a
+  // REAL LeadApiClient from the process env (`LEAD_API_KEY_CALLER`, i.e. the developer's
+  // local .env) and failed in a clean checkout / CI. They now inject the same fake client
+  // and an explicit test-only config as every other case, and additionally prove the
+  // Lead API is never contacted on these paths.
   it('reports not_found when the lead has no local processing record', async () => {
     findByLeadId.mockResolvedValue(null);
+    const client = fakeClient(baseDetail());
 
-    const result = await reevaluateNeedsReviewLead('unknown-lead');
+    const result = await reevaluateNeedsReviewLead('unknown-lead', { client, config: config() });
 
     expect(result).toEqual({ leadId: 'unknown-lead', outcome: 'not_found' });
     expect(reevaluateNeedsReviewDecision).not.toHaveBeenCalled();
+    expect(client.getLead).not.toHaveBeenCalled();
+    expect(client.getPerson).not.toHaveBeenCalled();
   });
 
   it('refuses a lead that is not currently NEEDS_REVIEW', async () => {
     findByLeadId.mockResolvedValue(processingRow({ status: ProcessingStatus.ELIGIBLE }));
+    const client = fakeClient(baseDetail());
 
-    const result = await reevaluateNeedsReviewLead('lead-1');
+    const result = await reevaluateNeedsReviewLead('lead-1', { client, config: config() });
 
     expect(result.outcome).toBe('not_needs_review');
     expect(reevaluateNeedsReviewDecision).not.toHaveBeenCalled();
+    expect(client.getLead).not.toHaveBeenCalled();
+    expect(client.getPerson).not.toHaveBeenCalled();
   });
 
   it('refuses a reason that is not on the explicit re-evaluable allow-list', async () => {
