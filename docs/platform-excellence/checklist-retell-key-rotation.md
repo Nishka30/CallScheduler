@@ -1,8 +1,15 @@
 # Checklist — Retell API key rotation (zero-downtime, dual-key)
 
-> The owner runs this checklist. The previously exposed key must be revoked. **None of these steps has been done.**
-> Prerequisite: the dual-key code (2026-12-23, uncommitted) must be **deployed to both CallScheduler and
-> Inbound** before step 3. Without it, use the fallback at the end.
+> The owner runs this checklist. The previously exposed key must be revoked. **No rotation step has been done.**
+> **Status 2026-12-23 (re-reviewed against the live code):** the dual-key code is **live** on both services
+> (CS `7f1968c`, Inbound `e71b95c`; startup logs show `previousKeyConfigured:false`), so step 1 is complete.
+> **Before step 3, also deploy `fix/retell-key-whitespace`** (CS `91eb24e`, Inbound `455993f`): it refuses to boot when
+> a pasted key contains whitespace. Until it is live, check by eye that the pasted key has no leading/trailing space
+> or newline — a stray newline would make every signed request fail with 401.
+> **Outbound calling is ON in production** (`RETELL_CALLING_ENABLED=true`; outbound is currently stopped upstream in
+> Guided Boost). From step 5, any lead Guided Boost offers is dialled with the **new** key.
+> **Rollback caution (DR-4):** from step 5 a Render *Rollback* restores the old deploy's environment, i.e. the old key
+> only — follow §8a of the [deployment plan](deployment-and-rollback-plan.md) for safe rollback targets.
 
 ## How the key is used (verified in code and in the Retell docs)
 
@@ -44,7 +51,7 @@ checks killed in both repos: ignoring the old key, passing the unfiltered old ke
 
 ## Procedure
 
-1. [ ] **Deploy the dual-key code** to CS and Inbound as part of the Phase 3 release. Confirm the startup log
+1. [x] **Deploy the dual-key code** to CS and Inbound as part of the Phase 3 release (done 2026-12-23). Confirm the startup log
    shows `previousKeyConfigured:false`.
 2. [ ] Find out **which key holds the webhook badge** today. It is assumed to be the exposed key.
 3. [ ] Create a **new** API key in the Retell dashboard. Store it **only** in the password manager. Never put it in chat,
@@ -59,7 +66,9 @@ checks killed in both repos: ignoring the old key, passing the unfiltered old ke
    slot. Expect the `PREVIOUS api key` WARN lines, and **no** 401s.
 6. [ ] Verify that both deploys are `live` and that the startup log shows `previousKeyActive:true` with the expected
    `previousKeyUntil`. CS outbound auth now uses the new key. Check it with a read-only `list-agents` call from a trusted
-   shell if needed (calling stays disabled).
+   shell if needed. Note: `RETELL_CALLING_ENABLED` is **true** in production, so a lead offered by Guided Boost
+   would be dialled with the new key from this point — rotate while outbound is paused upstream, or confirm with
+   David that no offers are expected.
 7. [ ] **Move the webhook badge** to the new key in Retell. Note the time.
 8. [ ] Verify that new traffic verifies through the **primary** slot:
    - Run an owner test call (staged plan) or send a Retell test webhook.

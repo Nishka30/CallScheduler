@@ -2,7 +2,13 @@
 
 > Verified read-only on 2026-12-23 via the Render API: `healthCheckPath: ""` on **all three** services, so Render only
 > checks that the TCP port is open. **None of these steps has been done.** Changing the path is a production setting
-> change, so the owner makes it.
+> change, so the owner makes it in the Render Dashboard (the Render MCP and API tooling available here cannot edit an
+> existing service's health-check path).
+> **Status 2026-12-23 19:00 UTC:** the Phase 3 code is live (step 1 done). Re-measured from outside Render, 10 samples
+> each, all 200: CS `/health/ready` 0.38–1.27 s, Inbound `/health/ready` 0.53–1.06 s, Watchdog `/health` 0.35–0.52 s —
+> all well inside the 5 s timeout. Both readiness endpoints fail **only** when the database is unreachable or slower
+> than 2 s; Inbound's `guided_boost_api` / `retell_webhook_key` entries check configuration presence only (no network
+> call), so a Guided Boost outage cannot take Inbound out of routing.
 
 ## Render's behaviour (from Render docs, checked 2026-12-23)
 
