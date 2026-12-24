@@ -317,3 +317,51 @@ describe('processBookingFunction — dual key', () => {
     expect((await run(NEW_KEY, OLD_KEY)).status).toBe('unknown_call');
   });
 });
+
+describe('key format (boot validation): no whitespace in key material', () => {
+  it.each([
+    ['trailing newline on the primary', { RETELL_API_KEY: `${NEW_KEY}\n` }, /RETELL_API_KEY: must not contain whitespace/],
+    ['leading space on the primary', { RETELL_API_KEY: ` ${NEW_KEY}` }, /RETELL_API_KEY: must not contain whitespace/],
+    ['inner tab on the primary', { RETELL_API_KEY: 'retell-new\tkey' }, /RETELL_API_KEY: must not contain whitespace/],
+    [
+      'CRLF on the previous key',
+      {
+        RETELL_API_KEY: NEW_KEY,
+        RETELL_API_KEY_PREVIOUS: `${OLD_KEY}\r\n`,
+        RETELL_API_KEY_PREVIOUS_UNTIL: new Date(NOW + DAY).toISOString(),
+      },
+      /RETELL_API_KEY_PREVIOUS: must not contain whitespace/,
+    ],
+  ])('refuses to boot on %s, naming the variable but never echoing the key', (_label, extra, rule) => {
+    let message = '';
+    try {
+      parseEnv({ DATABASE_URL: DB, ...extra }, NOW);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toMatch(rule);
+    expect(message).not.toContain(NEW_KEY);
+    expect(message).not.toContain(OLD_KEY);
+    expect(message).not.toContain('retell-new');
+  });
+
+  it('still boots with clean keys (primary only, and primary + previous)', () => {
+    expect(() => parseEnv({ DATABASE_URL: DB, RETELL_API_KEY: NEW_KEY }, NOW)).not.toThrow();
+    expect(() =>
+      parseEnv(
+        {
+          DATABASE_URL: DB,
+          RETELL_API_KEY: NEW_KEY,
+          RETELL_API_KEY_PREVIOUS: OLD_KEY,
+          RETELL_API_KEY_PREVIOUS_UNTIL: new Date(NOW + DAY).toISOString(),
+        },
+        NOW,
+      ),
+    ).not.toThrow();
+  });
+
+  it('a whitespace-only value still means "unset" (unchanged behaviour)', () => {
+    const env = parseEnv({ DATABASE_URL: DB, RETELL_API_KEY: NEW_KEY, RETELL_API_KEY_PREVIOUS: '   ' }, NOW);
+    expect(env.RETELL_API_KEY_PREVIOUS).toBeUndefined();
+  });
+});
