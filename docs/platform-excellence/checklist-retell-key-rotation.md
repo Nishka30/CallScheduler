@@ -3,9 +3,11 @@
 > The owner runs this checklist. The previously exposed key must be revoked. **No rotation step has been done.**
 > **Status 2026-12-23 (re-reviewed against the live code):** the dual-key code is **live** on both services
 > (CS `7f1968c`, Inbound `e71b95c`; startup logs show `previousKeyConfigured:false`), so step 1 is complete.
-> **Before step 3, also deploy `fix/retell-key-whitespace`** (CS `91eb24e`, Inbound `455993f`): it refuses to boot when
-> a pasted key contains whitespace. Until it is live, check by eye that the pasted key has no leading/trailing space
-> or newline — a stray newline would make every signed request fail with 401.
+> **Whitespace rejection is LIVE** (deployed 2026-12-24: CS `e182dd4`, Inbound `128411a`; both booted, so today's key
+> is clean). A key pasted with a space/newline now fails boot with a value-free message, and Render keeps the previous
+> instance serving — fix the value and save again.
+> **Prerequisites still open:** the new key (owner creates it in Retell, stores it only in the password manager) and
+> explicit approval of the window.
 > **Outbound calling is ON in production** (`RETELL_CALLING_ENABLED=true`; outbound is currently stopped upstream in
 > Guided Boost). From step 5, any lead Guided Boost offers is dialled with the **new** key.
 > **Rollback caution (DR-4):** from step 5 a Render *Rollback* restores the old deploy's environment, i.e. the old key

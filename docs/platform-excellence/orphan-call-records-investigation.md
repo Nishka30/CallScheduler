@@ -52,3 +52,26 @@ WHERE id IN ('872243e3-6e59-49b8-8dd7-f56078aa60fc', '2196fbde-7606-4480-8125-fc
 Alternatives: leave them (harmless log noise, and they keep blocking re-dial of these leads), or enable the reaper
 (sets `CANCELED` / `orphaned_unreconciled` — less accurate than `FAILED` for a known provider refusal, and the reaper
 stays on for future orphans).
+
+## Resolution — executed 2026-12-24 11:37:44 UTC (approved; David confirmed the leads are not to be re-dialled)
+
+Pre-check (read-only, immediately before): all three rows unchanged since creation — `PENDING`, `retellCallId` NULL,
+no `startedAt`/`endedAt`/outcome/`disconnectionReason`, `updatedAt = createdAt`, one call record per lead, each lead
+`FAILED` with its original Retell 400/402 error; no triggers on `call_records`.
+
+Executed as one atomic `DO` block: lock the three rows by exact id (`FOR UPDATE`), re-assert every pre-condition above
+plus the lead state, `RAISE EXCEPTION` (full rollback) unless exactly 3 matched, update by exact id, `RAISE EXCEPTION`
+unless exactly 3 rows changed.
+
+Verified afterwards:
+
+| Check | Result |
+|---|---|
+| The three rows | `FAILED`, `disconnectionReason = provider_refused_pre_dial`, `endedAt = updatedAt = 2026-12-24 11:37:44.935Z`, `retellCallId` still NULL, `createdAt` unchanged |
+| Other `call_records` | total 179 → 179; `FAILED` 37 → 40; rows modified since the pre-check = exactly these 3 ids |
+| `lead_processing` | 0 rows modified |
+| Orphans | G3-7 = 0; the reconciliation log reports `orphanedCallRecords:0` from the next cycle (last WARN 11:37:37) |
+| Reaper | `LEAD_ORPHAN_REAP_ENABLED` still unset (off); `reapedOrphans:0` |
+| Rows deleted | none |
+
+Restore point if ever needed: Neon branch `pre-phase3-20261223-1626` (`br-curly-leaf-ae2hhb46`).
