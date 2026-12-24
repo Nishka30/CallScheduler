@@ -5,7 +5,7 @@
 > Test emails go **only** to an explicitly approved test recipient. Operational recipients receive nothing until
 > phase C, which needs its own approval.
 
-## Code state (2026-12-23, uncommitted, must be deployed to the Watchdog)
+## Code state (deployed to the Watchdog on 2026-12-23, commit `8361a54`; startup log `"email":false`)
 
 - **nodemailer upgraded 6.10.1 → 11.1.0.** This clears the nodemailer advisory: `npm audit --omit=dev` no longer lists it. The
   bundled types are used and `@types/nodemailer` has been removed. Node ≥ 20 is required; Render runs the Watchdog on
